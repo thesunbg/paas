@@ -164,7 +164,19 @@ Use `--https` instead of `--email` for automatic HTTPS without an email. Point D
 - containerd 2, crun, runc, the CNI plugins and BuildKit;
 - PostgreSQL for the control-plane state;
 - zram and kernel tuning;
-- a systemd unit for `paasd`.
+- a systemd unit for `paasd`;
+- `paas-ctl`, an on-host helper to stop or bring the node down.
+
+**Stopping a node.** On an installed host, `paas-ctl` wraps the systemd units:
+
+```bash
+sudo paas-ctl stop      # stop the control plane; app containers keep running (for upgrades/maintenance)
+sudo paas-ctl down      # bring the apps down too: stop paasd, the edge proxy, buildkit and containerd
+sudo paas-ctl up        # start everything again; paasd reconciles and restarts the apps
+sudo paas-ctl status    # show the state of the paas services
+```
+
+`paas-ctl down --with-db` also stops PostgreSQL, for a full shutdown of the control-plane host. Run `paas-ctl --help` for all commands.
 
 **2. Add servers when load grows.** Copy the join command from *Nodes → Add node* (or `paas join-command`):
 

@@ -303,6 +303,17 @@ install_paasd() {
   chmod 700 /var/lib/paas
 }
 
+# paas-ctl is the on-host stop/start/down helper (systemctl wrapper). It is not
+# required for the platform to run, so a failed download only warns.
+install_paas_ctl() {
+  if fetch "https://raw.githubusercontent.com/${PAAS_REPO}/main/scripts/paas-ctl.sh" /tmp/paas-ctl.new; then
+    install -m 0755 /tmp/paas-ctl.new /usr/local/bin/paas-ctl
+    rm -f /tmp/paas-ctl.new
+  else
+    warn "could not download paas-ctl; the platform still runs. Control it with systemctl (paasd.service) or install paas-ctl later."
+  fi
+}
+
 # The control plane's PostgreSQL holds all of paas's state: when the machine runs out
 # of memory the kernel must pick an app, never this. The postmaster gets a low OOM
 # score; its backends are put back to 0 (PG_OOM_ADJUST_*), so a runaway query can
@@ -422,6 +433,7 @@ install_packages
 install_runtime
 tune_kernel
 install_paasd
+install_paas_ctl
 if [ "$MODE" = server ]; then
   if [ -n "$DBURL" ]; then
     log "using the PostgreSQL at --database-url"
@@ -443,6 +455,8 @@ if [ -e /etc/systemd/system/paasd-proxy.service ]; then systemctl restart paasd-
 if [ "$MODE" = server ]; then
   log "done. Open ${SCHEME}://${DASH} (or http://$(hostname -I | awk '{print $1}'):8080) to create the administrator account."
   log "DNS: point *.${DOMAIN} and ${DASH} to this server."
+  log "Stop or bring this host down when needed: paas-ctl stop (control plane only) | paas-ctl down (apps too). See: paas-ctl --help"
 else
   log "done. This node registers itself with the control plane within a few seconds (see: journalctl -u paasd -f)."
+  log "Stop or bring this node down when needed: paas-ctl stop | paas-ctl down (see: paas-ctl --help)"
 fi

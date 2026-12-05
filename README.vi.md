@@ -179,7 +179,19 @@ Script sẽ cài:
 - containerd 2, crun, runc, các CNI plugin và BuildKit;
 - PostgreSQL để lưu trạng thái của control plane;
 - zram và tinh chỉnh kernel;
-- systemd unit cho `paasd`.
+- systemd unit cho `paasd`;
+- `paas-ctl`, lệnh tại host để dừng hoặc hạ node xuống.
+
+**Dừng một node.** Trên host đã cài, `paas-ctl` bọc các systemd unit:
+
+```bash
+sudo paas-ctl stop      # dừng control plane; container app vẫn chạy (dùng khi nâng cấp/bảo trì)
+sudo paas-ctl down      # hạ cả app xuống: dừng paasd, edge proxy, buildkit và containerd
+sudo paas-ctl up        # bật lại tất cả; paasd đồng bộ trạng thái và khởi động lại các app
+sudo paas-ctl status    # xem trạng thái các dịch vụ paas
+```
+
+`paas-ctl down --with-db` dừng luôn PostgreSQL, để tắt hẳn host control plane. Chạy `paas-ctl --help` để xem đầy đủ lệnh.
 
 **2. Thêm server khi tải tăng.** Copy lệnh join ở *Nodes → Add node* (hoặc chạy `paas join-command`):
 
