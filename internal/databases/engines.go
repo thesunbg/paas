@@ -357,7 +357,7 @@ func CreateLogical(engine string, c Credentials, maxConns int) (Command, error) 
 	case Postgres:
 		sql := fmt.Sprintf(`DO $$ BEGIN
 IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = %[1]s) THEN
-  CREATE ROLE %[2]s LOGIN PASSWORD %[3]s CONNECTION LIMIT %[4]d;
+  CREATE ROLE %[2]s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD %[3]s CONNECTION LIMIT %[4]d;
 END IF; END $$;
 SELECT 'CREATE DATABASE %[5]s OWNER %[2]s' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = %[6]s)\gexec
 REVOKE ALL ON DATABASE %[5]s FROM PUBLIC;
@@ -414,20 +414,25 @@ func Backup(engine string, shared bool, c Credentials) (Command, string, error) 
 func Verify(engine string, shared bool, c Credentials, scratch string) (Command, error) {
 	switch engine {
 	case Postgres:
-		user := c.Username
+		// $A creates and drops the throwaway database (on a shared server that
+		// needs the superuser). The restore of the untrusted dump, however,
+		// always runs as the database's own login role ($U) into a scratch
+		// database it owns — never as the superuser — so a crafted dump cannot
+		// escalate through RESET ROLE. See Restore for the full rationale.
+		admin := c.Username
 		if shared {
-			user = "postgres"
+			admin = "postgres"
 		}
 		script := `set -u
-psql -U "$U" -d postgres -v ON_ERROR_STOP=1 -qc "DROP DATABASE IF EXISTS \"$V\"" -c "CREATE DATABASE \"$V\"" >/dev/null || exit 1
-pg_restore -U "$U" --no-owner --no-acl -d "$V" 2>/tmp/verify.err; rc=$?
-n=$(psql -U "$U" -d "$V" -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema')")
-psql -U "$U" -d postgres -qc "DROP DATABASE IF EXISTS \"$V\" WITH (FORCE)" >/dev/null
+psql -U "$A" -d postgres -v ON_ERROR_STOP=1 -qc "DROP DATABASE IF EXISTS \"$V\"" -c "CREATE DATABASE \"$V\" OWNER \"$U\"" >/dev/null || exit 1
+PGPASSWORD="$P" pg_restore -U "$U" --no-owner --no-acl -d "$V" 2>/tmp/verify.err; rc=$?
+n=$(psql -U "$A" -d "$V" -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema')")
+psql -U "$A" -d postgres -qc "DROP DATABASE IF EXISTS \"$V\" WITH (FORCE)" >/dev/null
 if [ $rc -ne 0 ]; then tail -3 /tmp/verify.err >&2; fi
 rm -f /tmp/verify.err
 [ -n "$n" ] || exit 1
 echo "$n"`
-		return Command{Cmd: []string{"sh", "-c", script}, Env: []string{"U=" + user, "V=" + scratch}}, nil
+		return Command{Cmd: []string{"sh", "-c", script}, Env: []string{"A=" + admin, "U=" + c.Username, "P=" + c.Password, "V=" + scratch}}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		// The dump names its database (--databases): point it at the scratch one.
@@ -465,18 +470,21 @@ echo "${n:-0}"`
 func Restore(engine string, shared bool, c Credentials, foreign bool) (Command, error) {
 	switch engine {
 	case Postgres:
-		user := c.Username
-		if shared {
-			user = "postgres"
-		}
-		cmd := []string{"pg_restore", "-U", user, "--clean", "--if-exists", "--no-owner", "-d", c.DBName}
+		// Restore as the database's own login role, never as the "postgres"
+		// superuser. The dump is attacker-controlled (a tenant's own backup, or
+		// an imported source), and a superuser restore is a known
+		// privilege-escalation path: a crafted custom-format archive can issue
+		// RESET ROLE / SET SESSION AUTHORIZATION to shed any --role and regain
+		// the superuser session, then run COPY ... TO PROGRAM, CREATE FUNCTION
+		// ... LANGUAGE c, and so reach RCE and every other tenant's data on a
+		// shared server. The tenant role owns its database, so it can replace
+		// every object it holds; and because it is NOSUPERUSER, RESET ROLE only
+		// ever lands back on that same unprivileged login role.
+		cmd := []string{"pg_restore", "-U", c.Username, "--clean", "--if-exists", "--no-owner", "-d", c.DBName}
 		if foreign {
 			cmd = append(cmd, "--no-acl") // extra users get their grants again from CreateUser
 		}
-		if shared {
-			cmd = append(cmd, "--role="+c.Username)
-		}
-		return Command{Cmd: cmd}, nil
+		return Command{Cmd: cmd, Env: []string{"PGPASSWORD=" + c.Password}}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		return Command{Cmd: f.cmd("-uroot"), Env: []string{"MYSQL_PWD=" + firstNonEmpty(c.RootPass, c.Password)}}, nil
@@ -619,7 +627,7 @@ func CreateUser(engine string, shared bool, c Credentials, name, password, role 
 			seq = "USAGE, SELECT, UPDATE"
 		}
 		u, owner, db := quoteIdent(name), quoteIdent(c.Username), quoteIdent(c.DBName)
-		sql := fmt.Sprintf(`CREATE ROLE %[1]s LOGIN PASSWORD %[2]s CONNECTION LIMIT 20;
+		sql := fmt.Sprintf(`CREATE ROLE %[1]s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD %[2]s CONNECTION LIMIT 20;
 GRANT CONNECT ON DATABASE %[3]s TO %[1]s;
 \c %[3]s
 GRANT USAGE ON SCHEMA public TO %[1]s;
@@ -723,16 +731,17 @@ func ImportFrom(engine string, shared bool, c Credentials, sourceURL string) (Co
 		if u.Scheme != "postgres" && u.Scheme != "postgresql" {
 			return Command{}, fmt.Errorf("the source must be a postgres:// URL")
 		}
-		user := c.Username
-		role := ""
-		if shared {
-			user, role = "postgres", " --role="+shQuote(c.Username)
-		}
+		// Restore as the database's own login role, never the "postgres"
+		// superuser: the source is tenant-supplied, so the dump it produces is
+		// untrusted and a superuser restore would be a privilege-escalation path
+		// (a crafted archive can RESET ROLE back to the superuser). See Restore.
+		// PGPASSWORD authenticates the destination restore; the source password
+		// travels inside SRC_URL, which libpq prefers for the pg_dump leg.
 		script := fmt.Sprintf(`F=%[1]s
 pg_dump --no-owner --no-acl -Fc -d "$SRC_URL" -f "$F" || { rm -f "$F"; exit %[2]d; }
-pg_restore -U %[3]s --clean --if-exists --no-owner --no-acl%[4]s -d %[5]s "$F"
-rc=$?; rm -f "$F"; exit $rc`, shQuote(file), ImportExitDump, shQuote(user), role, shQuote(c.DBName))
-		return Command{Cmd: []string{"sh", "-c", script}, Env: []string{"SRC_URL=" + sourceURL}}, nil
+PGPASSWORD="$DST_PASS" pg_restore -U %[3]s --clean --if-exists --no-owner --no-acl -d %[4]s "$F"
+rc=$?; rm -f "$F"; exit $rc`, shQuote(file), ImportExitDump, shQuote(c.Username), shQuote(c.DBName))
+		return Command{Cmd: []string{"sh", "-c", script}, Env: []string{"SRC_URL=" + sourceURL, "DST_PASS=" + c.Password}}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		if u.Scheme != "mysql" && u.Scheme != "mariadb" {

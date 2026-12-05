@@ -226,8 +226,15 @@ func TestMajorUpgradeShared(t *testing.T) {
 	tl := e.agent.tlCopy()
 	// Logical database and role created on the target before the restore; dropped on the old server last.
 	requireBefore(t, tl, []string{"pg_dump"}, []string{"-18", "CREATE ROLE"})
-	requireBefore(t, tl, []string{"-18", "CREATE ROLE"}, []string{"-18", "pg_restore", "--role="})
+	requireBefore(t, tl, []string{"-18", "CREATE ROLE"}, []string{"-18", "pg_restore", "--no-owner"})
 	requireBefore(t, tl, []string{"-18", "pg_restore"}, []string{"run web-"})
+	// Security: the untrusted dump is never replayed as the postgres superuser,
+	// which would let a crafted archive escalate via RESET ROLE (see databases.Restore).
+	for _, e := range tl {
+		if strings.Contains(e, "pg_restore") && (strings.Contains(e, "-U postgres") || strings.Contains(e, "--role=")) {
+			t.Fatalf("restore runs as the superuser (escalation risk): %s", e)
+		}
+	}
 	requireBefore(t, tl, []string{"run web-"}, []string{"exec shared17-c", "DROP DATABASE IF EXISTS"})
 	if i := at(tl, "exec shared17-c", "DROP DATABASE IF EXISTS \"s1\""); i < 0 {
 		t.Fatalf("old logical database not dropped:\n%s", strings.Join(tl, "\n"))

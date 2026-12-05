@@ -207,3 +207,57 @@ func TestMySQLFamily(t *testing.T) {
 		})
 	}
 }
+
+// TestPostgresRestoreNeverSuperuser guards the privilege-escalation fix: on a
+// shared server a tenant-controlled dump must be replayed as the tenant's own
+// NOSUPERUSER login role, never as "postgres" with --role=. A superuser restore
+// lets a crafted archive RESET ROLE back to the superuser and reach RCE and
+// every other tenant's data on the shared instance.
+func TestPostgresRestoreNeverSuperuser(t *testing.T) {
+	c := Credentials{Username: "tenant_x", Password: "pw", DBName: "tenant_x", RootPass: "rootpw"}
+	flat := func(cmd Command) string { return strings.Join(cmd.Cmd, " ") }
+
+	restore, err := Restore(Postgres, true, c, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imp, err := ImportFrom(Postgres, true, c, "postgres://a:b@old:5432/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver, err := Verify(Postgres, true, c, "scratch_db")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, s := range map[string]string{"restore": flat(restore), "import": flat(imp), "verify": flat(ver)} {
+		if strings.Contains(s, "-U postgres") || strings.Contains(s, "--role=") {
+			t.Errorf("%s replays the dump as the superuser (escalation risk): %s", name, s)
+		}
+		if !strings.Contains(s, "-U tenant_x") && !strings.Contains(s, "-U 'tenant_x'") && !strings.Contains(s, `-U "$U"`) {
+			t.Errorf("%s does not restore as the tenant login role: %s", name, s)
+		}
+	}
+
+	// The restore command must carry the tenant password so the non-superuser
+	// login can authenticate.
+	if !slices.Contains(restore.Env, "PGPASSWORD=pw") {
+		t.Errorf("restore is missing the tenant password: %v", restore.Env)
+	}
+
+	// Verify's admin DDL may still use the superuser to create the scratch
+	// database, but that database is owned by the tenant, and the untrusted
+	// pg_restore step is the one that drops to the tenant role.
+	if !strings.Contains(flat(ver), `CREATE DATABASE \"$V\" OWNER \"$U\"`) {
+		t.Errorf("verify scratch database is not owned by the tenant: %s", flat(ver))
+	}
+
+	// Roles on shared servers are created without superuser powers.
+	create, err := CreateLogical(Postgres, c, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(create.Stdin, "NOSUPERUSER") || !strings.Contains(create.Stdin, "NOCREATEROLE") {
+		t.Errorf("shared role is not created NOSUPERUSER: %s", create.Stdin)
+	}
+}

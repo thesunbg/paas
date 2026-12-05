@@ -91,15 +91,20 @@ func TestMissingExtensions(t *testing.T) {
 func TestRestoreForeign(t *testing.T) {
 	c := Credentials{DBName: "d", Username: "u", Password: "p", RootPass: "r"}
 	pg, _ := Restore(Postgres, true, c, true)
-	if !strings.Contains(strings.Join(pg.Cmd, " "), "--no-acl") || !strings.Contains(strings.Join(pg.Cmd, " "), "--role=u") {
+	j := strings.Join(pg.Cmd, " ")
+	if !strings.Contains(j, "--no-acl") || !strings.Contains(j, "-U u") {
 		t.Errorf("foreign postgres restore: %v", pg.Cmd)
+	}
+	// The untrusted dump must never be replayed as the superuser (RESET ROLE escalation).
+	if strings.Contains(j, "-U postgres") || strings.Contains(j, "--role=") {
+		t.Errorf("foreign postgres restore runs as the superuser: %v", pg.Cmd)
 	}
 	pg, _ = Restore(Postgres, true, c, false)
 	if strings.Contains(strings.Join(pg.Cmd, " "), "--no-acl") {
 		t.Errorf("a restore into the same server keeps ACLs: %v", pg.Cmd)
 	}
 	m, _ := Restore(Mongo, false, c, true)
-	j := strings.Join(m.Cmd, " ")
+	j = strings.Join(m.Cmd, " ")
 	if !strings.Contains(j, "--nsExclude=admin.*") || strings.Contains(j, "--drop") {
 		t.Errorf("foreign mongo restore must skip admin.* and not drop: %v", m.Cmd)
 	}
