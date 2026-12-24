@@ -3,9 +3,12 @@
 package databases
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -347,6 +350,13 @@ type Command struct {
 	Stdin string
 }
 
+// pgAdminEnv goes with every psql that runs as the superuser of a shared server.
+// A tenant owns its database, so it can set the search_path of whoever connects
+// to it (ALTER DATABASE ... SET) and create functions, views and operators that
+// an unqualified name then resolves to, with the superuser's rights. A setting
+// sent by the client wins over that one: only the system catalog is searched.
+const pgAdminEnv = "PGOPTIONS=-c search_path=pg_catalog"
+
 func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 func quoteLit(s string) string   { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 func quoteMy(s string) string    { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
@@ -363,7 +373,7 @@ SELECT 'CREATE DATABASE %[5]s OWNER %[2]s' WHERE NOT EXISTS (SELECT FROM pg_data
 REVOKE ALL ON DATABASE %[5]s FROM PUBLIC;
 GRANT ALL ON DATABASE %[5]s TO %[2]s;
 `, quoteLit(c.Username), quoteIdent(c.Username), quoteLit(c.Password), maxConns, quoteIdent(c.DBName), quoteLit(c.DBName))
-		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres"}, Stdin: sql}, nil
+		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres"}, Env: []string{pgAdminEnv}, Stdin: sql}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		sql := fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s;\nCREATE USER IF NOT EXISTS %s@'%%' IDENTIFIED BY %s WITH MAX_USER_CONNECTIONS %d;\nGRANT ALL PRIVILEGES ON %s.* TO %s@'%%';\nFLUSH PRIVILEGES;\n",
@@ -378,7 +388,7 @@ func DropLogical(engine string, c Credentials) (Command, error) {
 	switch engine {
 	case Postgres:
 		sql := fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);\nDROP ROLE IF EXISTS %s;\n", quoteIdent(c.DBName), quoteIdent(c.Username))
-		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres"}, Stdin: sql}, nil
+		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres"}, Env: []string{pgAdminEnv}, Stdin: sql}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		sql := fmt.Sprintf("DROP DATABASE IF EXISTS %s;\nDROP USER IF EXISTS %s@'%%';\n", quoteMy(c.DBName), quoteLit(c.Username))
@@ -432,9 +442,29 @@ if [ $rc -ne 0 ]; then tail -3 /tmp/verify.err >&2; fi
 rm -f /tmp/verify.err
 [ -n "$n" ] || exit 1
 echo "$n"`
-		return Command{Cmd: []string{"sh", "-c", script}, Env: []string{"A=" + admin, "U=" + c.Username, "P=" + c.Password, "V=" + scratch}}, nil
+		return Command{Cmd: []string{"sh", "-c", script}, Env: []string{pgAdminEnv, "A=" + admin, "U=" + c.Username, "P=" + c.Password, "V=" + scratch}}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
+		if shared {
+			// The dump is the tenant's: replay it as a user that exists for this check
+			// only and can reach nothing but the scratch database (see myReplayFlags).
+			script := `set -eu
+Q=$(printf '\140')
+R=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+root() { MYSQL_PWD="$ROOT_PASS" "$C" -uroot "$@"; }
+trap 'root -e "DROP DATABASE IF EXISTS $Q$V$Q; DROP USER IF EXISTS '"'"'$VU'"'"'@'"'"'%'"'"'"' EXIT
+root <<SQL
+DROP DATABASE IF EXISTS $Q$V$Q;
+CREATE DATABASE $Q$V$Q;
+DROP USER IF EXISTS '$VU'@'%';
+CREATE USER '$VU'@'%' IDENTIFIED BY '$R';
+GRANT ALL PRIVILEGES ON $Q$V$Q.* TO '$VU'@'%';
+SET GLOBAL log_bin_trust_function_creators=1;
+SQL
+sed -e "s/^CREATE DATABASE \(.*\)$Q$D$Q/CREATE DATABASE \1$Q$V$Q/" -e "s/^USE $Q$D$Q;/USE $Q$V$Q;/" | ` + myStripDefiner + ` | MYSQL_PWD="$R" "$C" ` + myReplayFlags + ` -h127.0.0.1 -u"$VU"
+root -N -e "SELECT count(*) FROM information_schema.tables WHERE table_schema='$V'"`
+			return Command{Cmd: []string{"sh", "-c", script}, Env: []string{"ROOT_PASS=" + c.RootPass, "C=" + f.client, "D=" + c.DBName, "V=" + scratch, "VU=" + verifyUser(scratch)}}, nil
+		}
 		// The dump names its database (--databases): point it at the scratch one.
 		// BQ stands for a backquote, escaped (\`) inside the shell's double quotes.
 		script := strings.ReplaceAll(`set -eu
@@ -464,6 +494,37 @@ echo "${n:-0}"`
 	return Command{}, fmt.Errorf("unknown engine %q", engine)
 }
 
+// Replaying a dump of the MySQL family on a shared server. The dump is the
+// tenant's (its own backup, a file it uploaded, or text its "source server" sent
+// to the dump tool), so it runs as the tenant's own user, and the client that
+// reads it, a process inside the shared server, must obey nothing but SQL:
+//   - --binary-mode turns off the client's own commands (\! runs a shell);
+//   - --local-infile=0 refuses LOAD DATA LOCAL, which reads the server's files.
+const myReplayFlags = "--binary-mode --local-infile=0"
+
+// myStripDefiner drops the DEFINER of views, triggers, events and routines: an
+// ordinary user may only create them as itself, which is the default. The four
+// patterns are how the dump tools write them; row data never starts a line so.
+const myStripDefiner = "LC_ALL=C sed -E " +
+	"-e '/^(CREATE|\\/\\*!50013|\\/\\*!50003 CREATE\\*\\/ \\/\\*!50017|\\/\\*!50106 CREATE\\*\\/ \\/\\*!50117) DEFINER=/s/ DEFINER=`[^`]*`(@`[^`]*`)?/ /'"
+
+// myReplay is the shell pipeline that replays the dump on stdin as $DST_USER.
+func myReplay(f myFamily, args ...string) string {
+	return myStripDefiner + ` | MYSQL_PWD="$DST_PASS" ` + strings.Join(f.cmd(append([]string{myReplayFlags, "-h127.0.0.1", `-u"$DST_USER"`}, args...)...), " ")
+}
+
+// myAllowRoutines lets ordinary users create functions and triggers while the
+// binary log is on (the MySQL default), as the replay as root could.
+func myAllowRoutines(f myFamily) string {
+	return `MYSQL_PWD="$ROOT_PASS" ` + f.client + ` -uroot -e "SET GLOBAL log_bin_trust_function_creators=1" || exit 1
+`
+}
+
+// verifyUser names the user of a scratch database (at most 32 characters).
+func verifyUser(scratch string) string {
+	return fmt.Sprintf("paas_v_%x", sha256.Sum256([]byte(scratch)))[:31]
+}
+
 // Restore returns a command that reads a dump on stdin. foreign says the dump was taken on another
 // server (a move): the roles its ACLs name may not exist here (pg_restore would exit non-zero), and
 // a Mongo dump carries the source's admin users, which must not replace the new server's own root.
@@ -487,6 +548,10 @@ func Restore(engine string, shared bool, c Credentials, foreign bool) (Command, 
 		return Command{Cmd: cmd, Env: []string{"PGPASSWORD=" + c.Password}}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
+		if shared {
+			return Command{Cmd: []string{"sh", "-c", myAllowRoutines(f) + myReplay(f)},
+				Env: []string{"ROOT_PASS=" + c.RootPass, "DST_USER=" + c.Username, "DST_PASS=" + c.Password}}, nil
+		}
 		return Command{Cmd: f.cmd("-uroot"), Env: []string{"MYSQL_PWD=" + firstNonEmpty(c.RootPass, c.Password)}}, nil
 	case Mongo:
 		cmd := []string{"mongorestore", "--quiet", "--archive", "--gzip", "-u", c.Username, "-p", c.Password, "--authenticationDatabase", "admin"}
@@ -528,7 +593,7 @@ func Stats(engine string, shared bool, c Credentials) (Command, error) {
 			user = "postgres"
 		}
 		q := fmt.Sprintf("SELECT pg_database_size(%[1]s), (SELECT count(*) FROM pg_stat_activity WHERE datname = %[1]s)", quoteLit(c.DBName))
-		return Command{Cmd: []string{"psql", "-At", "-F", " ", "-U", user, "-d", "postgres", "-c", q}}, nil
+		return Command{Cmd: []string{"psql", "-At", "-F", " ", "-U", user, "-d", "postgres", "-c", q}, Env: []string{pgAdminEnv}}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		q := fmt.Sprintf("SELECT (SELECT COALESCE(SUM(data_length+index_length),0) FROM information_schema.tables WHERE table_schema=%[1]s), (SELECT COUNT(*) FROM information_schema.processlist WHERE db=%[1]s)", quoteLit(c.DBName))
@@ -550,7 +615,7 @@ func VersionCommand(engine string, shared bool, c Credentials) Command {
 		if shared {
 			user = "postgres"
 		}
-		return Command{Cmd: []string{"psql", "-At", "-U", user, "-d", "postgres", "-c", "SHOW server_version"}}
+		return Command{Cmd: []string{"psql", "-At", "-U", user, "-d", "postgres", "-c", "SHOW server_version"}, Env: []string{pgAdminEnv}}
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		return Command{Cmd: f.cmd("-uroot", "-N", "-B", "-e", "SELECT VERSION()"), Env: []string{"MYSQL_PWD=" + firstNonEmpty(c.RootPass, c.Password)}}
@@ -596,7 +661,7 @@ func SetReadOnly(engine string, shared bool, c Credentials, on bool) (Command, e
 			sql = fmt.Sprintf("ALTER DATABASE %s SET default_transaction_read_only = on;\nSELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid();\n",
 				quoteIdent(c.DBName), quoteLit(c.DBName))
 		}
-		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", "postgres"}, Stdin: sql}, nil
+		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", "postgres"}, Env: []string{pgAdminEnv}, Stdin: sql}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		sql := fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO %s@'%%';\nFLUSH PRIVILEGES;\n", quoteMy(c.DBName), quoteLit(c.Username))
@@ -640,7 +705,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE %[6]s IN SCHEMA public GRANT %[5]s ON SEQUENCE
 		if shared {
 			admin = "postgres"
 		}
-		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", admin, "-d", "postgres"}, Stdin: sql}, nil
+		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", admin, "-d", "postgres"}, Env: []string{pgAdminEnv}, Stdin: sql}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		priv := "SELECT"
@@ -674,7 +739,7 @@ DROP ROLE IF EXISTS %[1]s;
 		if shared {
 			admin = "postgres"
 		}
-		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", admin, "-d", "postgres"}, Stdin: sql}, nil
+		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", admin, "-d", "postgres"}, Env: []string{pgAdminEnv}, Stdin: sql}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		sql := fmt.Sprintf("DROP USER IF EXISTS %s@'%%';\n", quoteLit(name))
@@ -691,7 +756,7 @@ func SetPassword(engine string, shared bool, c Credentials, name, password strin
 		if shared {
 			admin = "postgres"
 		}
-		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", admin, "-d", "postgres"},
+		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", admin, "-d", "postgres"}, Env: []string{pgAdminEnv},
 			Stdin: fmt.Sprintf("ALTER ROLE %s PASSWORD %s;\n", quoteIdent(name), quoteLit(password))}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
@@ -737,11 +802,29 @@ func ImportFrom(engine string, shared bool, c Credentials, sourceURL string) (Co
 		// (a crafted archive can RESET ROLE back to the superuser). See Restore.
 		// PGPASSWORD authenticates the destination restore; the source password
 		// travels inside SRC_URL, which libpq prefers for the pg_dump leg.
+		src, err := pgImportSource(u)
+		if err != nil {
+			return Command{}, err
+		}
+		// pg_dump runs inside the server that pg_hba lets in from the loopback
+		// without a password, as anyone: the name is resolved here, the address
+		// checked, and the connection made to that address (hostaddr), so the
+		// name cannot resolve to something else the second time.
 		script := fmt.Sprintf(`F=%[1]s
-pg_dump --no-owner --no-acl -Fc -d "$SRC_URL" -f "$F" || { rm -f "$F"; exit %[2]d; }
+IPS=$(getent ahosts "$SRC_HOST" | awk '{print $1}' | sort -u)
+[ -n "$IPS" ] || { echo "cannot resolve $SRC_HOST" >&2; exit %[2]d; }
+IP=
+for i in $IPS; do
+  case "$i" in
+    127.*|0.*|::|::1|::ffff:127.*|::ffff:0.*) echo "the source must be another server, not $i" >&2; exit %[2]d;;
+    *:*) IP=${IP:-$i};;
+    *) case "$IP" in ''|*:*) IP=$i;; esac;;
+  esac
+done
+pg_dump --no-owner --no-acl -Fc -d "${SRC_URL}hostaddr=$IP" -f "$F" || { rm -f "$F"; exit %[2]d; }
 PGPASSWORD="$DST_PASS" pg_restore -U %[3]s --clean --if-exists --no-owner --no-acl -d %[4]s "$F"
 rc=$?; rm -f "$F"; exit $rc`, shQuote(file), ImportExitDump, shQuote(c.Username), shQuote(c.DBName))
-		return Command{Cmd: []string{"sh", "-c", script}, Env: []string{"SRC_URL=" + sourceURL, "DST_PASS=" + c.Password}}, nil
+		return Command{Cmd: []string{"sh", "-c", script}, Env: []string{"SRC_URL=" + src, "SRC_HOST=" + u.Hostname(), "DST_PASS=" + c.Password}}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		if u.Scheme != "mysql" && u.Scheme != "mariadb" {
@@ -750,6 +833,12 @@ rc=$?; rm -f "$F"; exit $rc`, shQuote(file), ImportExitDump, shQuote(c.Username)
 		src := strings.TrimPrefix(u.Path, "/")
 		if src == "" {
 			return Command{}, fmt.Errorf("the source URL must name a database (mysql://user:pass@host:3306/name)")
+		}
+		if strings.HasPrefix(src, "-") {
+			return Command{}, fmt.Errorf("invalid database name %q in the source URL", src) // would be an option of the dump tool
+		}
+		if err := checkImportHost(u); err != nil {
+			return Command{}, err
 		}
 		pass, _ := u.User.Password()
 		port := firstNonEmpty(u.Port(), "3306")
@@ -761,17 +850,23 @@ rc=$?; rm -f "$F"; exit $rc`, shQuote(file), ImportExitDump, shQuote(c.Username)
 		if f.dumpSkipsCertCheck {
 			sslProbe = "$D --help 2>/dev/null | grep -q ssl-verify-server-cert && OPTS=\"$OPTS --skip-ssl-verify-server-cert\"\n"
 		}
+		// On a shared server the dump is replayed as the tenant (see myReplayFlags);
+		// a dedicated server is the tenant's own, root included.
+		allow, replay := "", `MYSQL_PWD="$DST_PASS" `+f.client+" -uroot "+shQuote(c.DBName)
+		env := []string{"DST_PASS=" + firstNonEmpty(c.RootPass, c.Password)}
+		if shared {
+			allow, replay = myAllowRoutines(f), myReplay(f, shQuote(c.DBName))
+			env = []string{"ROOT_PASS=" + c.RootPass, "DST_USER=" + c.Username, "DST_PASS=" + c.Password}
+		}
 		script := fmt.Sprintf(`F=%[1]s
-D=%[4]s; OPTS=""
+%[3]sD=%[4]s; OPTS=""
 %[6]s$D --help 2>/dev/null | grep -q column-statistics && OPTS="$OPTS --column-statistics=0"
 $D --help 2>/dev/null | grep -q set-gtid-purged && OPTS="$OPTS --set-gtid-purged=OFF"
 MYSQL_PWD="$SRC_PASS" $D $OPTS -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" --single-transaction --routines --triggers --no-tablespaces "$SRC_DB" > "$F" || { rm -f "$F"; exit %[2]d; }
-MYSQL_PWD="$DST_PASS" %[5]s -uroot %[3]s < "$F"
-rc=$?; rm -f "$F"; exit $rc`, shQuote(file), ImportExitDump, shQuote(c.DBName), f.dump, f.client, sslProbe)
-		return Command{Cmd: []string{"sh", "-c", script}, Env: []string{
-			"SRC_HOST=" + u.Hostname(), "SRC_PORT=" + port, "SRC_USER=" + u.User.Username(), "SRC_PASS=" + pass, "SRC_DB=" + src,
-			"DST_PASS=" + firstNonEmpty(c.RootPass, c.Password),
-		}}, nil
+{ %[5]s; } < "$F"
+rc=$?; rm -f "$F"; exit $rc`, shQuote(file), ImportExitDump, allow, f.dump, replay, sslProbe)
+		return Command{Cmd: []string{"sh", "-c", script}, Env: append(env,
+			"SRC_HOST="+u.Hostname(), "SRC_PORT="+port, "SRC_USER="+u.User.Username(), "SRC_PASS="+pass, "SRC_DB="+src)}, nil
 	case Mongo:
 		if u.Scheme != "mongodb" && u.Scheme != "mongodb+srv" {
 			return Command{}, fmt.Errorf("the source must be a mongodb:// URL")
@@ -787,6 +882,47 @@ rc=$?; rm -f "$F"; exit $rc`, shQuote(file), ImportExitDump, shQuote(c.DBName+".
 		return Command{Cmd: []string{"sh", "-c", script}, Env: []string{"SRC_URL=" + sourceURL, "SRC_DB=" + src, "DST_USER=" + c.Username, "DST_PASS=" + c.Password}}, nil
 	}
 	return Command{}, fmt.Errorf("importing is not supported for %s; restore a dump file instead", engine)
+}
+
+var importHostRe = regexp.MustCompile(`^[A-Za-z0-9_]([A-Za-z0-9._-]*[A-Za-z0-9_.])?$`)
+
+// checkImportHost accepts one host name or address that is not this server. libpq
+// also takes lists of hosts and socket directories here: those are refused.
+func checkImportHost(u *url.URL) error {
+	h := u.Hostname()
+	ip := net.ParseIP(h)
+	if ip == nil && !importHostRe.MatchString(h) {
+		return fmt.Errorf("invalid host %q in the source URL", h)
+	}
+	if ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) || strings.EqualFold(strings.TrimSuffix(h, "."), "localhost") {
+		return fmt.Errorf("the source must be another server, not %s", h)
+	}
+	return nil
+}
+
+// Parameters a PostgreSQL source URL may carry. The rest of libpq's list names
+// another host (host, hostaddr, service) or files of the server (passfile, sslkey...).
+var pgImportParams = []string{"sslmode", "sslnegotiation", "channel_binding", "gssencmode", "connect_timeout",
+	"application_name", "options", "target_session_attrs", "keepalives", "keepalives_idle", "keepalives_interval", "keepalives_count"}
+
+// pgImportSource rebuilds the source URL from its checked parts. The result ends
+// where the script appends "hostaddr=<address>".
+func pgImportSource(u *url.URL) (string, error) {
+	if err := checkImportHost(u); err != nil {
+		return "", err
+	}
+	q := u.Query()
+	for k := range q {
+		if !slices.Contains(pgImportParams, k) {
+			return "", fmt.Errorf("the parameter %q is not supported in the source URL", k)
+		}
+	}
+	clean := url.URL{Scheme: "postgres", User: u.User, Host: u.Host, Path: u.Path}
+	if len(q) == 0 {
+		return clean.String() + "?", nil
+	}
+	// libpq reads a "+" as itself, not as a space.
+	return clean.String() + "?" + strings.ReplaceAll(q.Encode(), "+", "%20") + "&", nil
 }
 
 func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'" }

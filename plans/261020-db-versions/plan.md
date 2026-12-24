@@ -161,7 +161,7 @@ Sau mỗi phase: `go build ./... && go vet ./... && go test ./...`; web `npm run
 - Major upgrade một chiều, không rollback. Xoá (thêm rollback) khi có người mất dữ liệu vì upgrade hỏng mà backup pre-upgrade không đủ.
 - Không rollback cho cập nhật minor (backup là điểm lùi duy nhất).
 - Ngày EOL nằm trong Go. Xoá/đổi khi số engine hoặc tần suất release làm việc sửa tay thành gánh nặng.
-- Dump do tenant tạo được replay bằng superuser/root trên shared server (`Restore`, `engines.go`). **Có sẵn từ trước, không do plan này sinh ra**; major upgrade shared làm nó dễ kích hoạt hơn. Điều kiện xoá: một issue riêng (restore bằng role của tenant hoặc lọc `DEFINER`/event trigger); trước đó, cân nhắc cho major upgrade chỉ chạy dedicated.
+- ~~Dump do tenant tạo được replay bằng superuser/root trên shared server~~ Đã xử lý: mọi engine shared replay dump bằng user của chính database (MySQL/MariaDB bỏ `DEFINER`, tắt lệnh của client). Test: `internal/databases/shared_docker_test.go`.
 
 ## KHÔNG làm
 

@@ -162,7 +162,7 @@ func TestMySQLFamily(t *testing.T) {
 			dropU, _ := DropUser(tc.engine, true, c, "x")
 			pw, _ := SetPassword(tc.engine, true, c, "x", "z")
 			stats, _ := Stats(tc.engine, true, c)
-			restore, _ := Restore(tc.engine, true, c, false)
+			restore, _ := Restore(tc.engine, false, c, false) // dedicated: the server is the tenant's
 			ver := VersionCommand(tc.engine, true, c)
 			for name, cmd := range map[string]Command{"create": create, "drop": drop, "ro": ro, "rw": rw, "user": user, "dropuser": dropU, "pw": pw, "stats": stats, "restore": restore, "version": ver} {
 				if len(cmd.Cmd) < 2 || cmd.Cmd[0] != tc.client || cmd.Cmd[1] != "-uroot" || cmd.Env[0] != "MYSQL_PWD=r" {
@@ -191,8 +191,18 @@ func TestMySQLFamily(t *testing.T) {
 				t.Fatal(err)
 			}
 			script := imp.Cmd[2]
-			if !strings.Contains(script, "D="+tc.dump+";") || !strings.Contains(script, tc.client+" -uroot 'app'") {
+			if !strings.Contains(script, "D="+tc.dump+";") || !strings.Contains(script, tc.client+" --binary-mode --local-infile=0 -h127.0.0.1 -u\"$DST_USER\" 'app'") {
 				t.Errorf("import script uses the wrong tools:\n%s", script)
+			}
+			// Shared server: the dump is never replayed as root.
+			res, _ := Restore(tc.engine, true, c, false)
+			for name, s := range map[string]string{"import": script, "restore": res.Cmd[2]} {
+				if strings.Count(s, "-uroot") != 1 || !strings.Contains(s, "-uroot -e \"SET GLOBAL log_bin_trust") {
+					t.Errorf("%s uses root for more than the server setting:\n%s", name, s)
+				}
+			}
+			if _, err := ImportFrom(tc.engine, true, c, "mysql://a:b@old:3306/--all-databases"); err == nil {
+				t.Error("a database name that is an option was accepted")
 			}
 			other := "mysqldump"
 			if tc.engine == MySQL {
@@ -259,5 +269,72 @@ func TestPostgresRestoreNeverSuperuser(t *testing.T) {
 	}
 	if !strings.Contains(create.Stdin, "NOSUPERUSER") || !strings.Contains(create.Stdin, "NOCREATEROLE") {
 		t.Errorf("shared role is not created NOSUPERUSER: %s", create.Stdin)
+	}
+}
+
+func TestImportSource(t *testing.T) {
+	c := Credentials{Username: "u", Password: "p", DBName: "d"}
+	for _, bad := range []string{
+		"postgres://postgres@127.0.0.1/x", "postgres://postgres@localhost/x", "postgres://postgres@LOCALHOST./x", "postgres://postgres@[::1]/x",
+		"postgres://postgres@[::ffff:127.0.0.1]/x", "postgres://postgres@0.0.0.0/x", "postgres://postgres@:5432/x", "postgres:///x?host=/tmp",
+		"postgres://postgres@db.example.com,127.0.0.1/x", "postgres://postgres@%2Fvar%2Frun%2Fpostgresql/x",
+		"postgres://postgres@db.example.com/x?host=127.0.0.1", "postgres://postgres@db.example.com/x?hostaddr=127.0.0.1",
+		"postgres://postgres@db.example.com/x?service=s", "postgres://postgres@db.example.com/x?%68ost=127.0.0.1", "postgres://db.example.com/x?passfile=/etc/passwd",
+	} {
+		if cmd, err := ImportFrom(Postgres, true, c, bad); err == nil {
+			t.Errorf("accepted %s: %v", bad, cmd.Env)
+		}
+	}
+	for src, want := range map[string]string{
+		"postgresql://a:p%40%2Fw@db.example.com:6432/my%20db":               "postgres://a:p%40%2Fw@db.example.com:6432/my%20db?",
+		"postgres://a:b@1.2.3.4/x?sslmode=require&options=endpoint%3Da%20b": "postgres://a:b@1.2.3.4/x?options=endpoint%3Da%20b&sslmode=require&",
+	} {
+		cmd, err := ImportFrom(Postgres, true, c, src)
+		if err != nil || !slices.Contains(cmd.Env, "SRC_URL="+want) {
+			t.Errorf("%s: %v %v", src, cmd.Env, err)
+		}
+	}
+	if _, err := ImportFrom(MySQL, true, c, "mysql://root@127.0.0.1/x"); err == nil {
+		t.Error("mysql import from the server itself was accepted")
+	}
+}
+
+// TestSuperuserSearchPath: no psql runs as the superuser of a shared server with
+// the search_path of the tenant's database.
+func TestSuperuserSearchPath(t *testing.T) {
+	c := Credentials{Username: "u", Password: "p", DBName: "d", RootPass: "r"}
+	cmds := map[string]Command{"version": VersionCommand(Postgres, true, c)}
+	add := func(name string, cmd Command, err error) {
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		cmds[name] = cmd
+	}
+	cmd, err := CreateLogical(Postgres, c, 5)
+	add("create", cmd, err)
+	cmd, err = DropLogical(Postgres, c)
+	add("drop", cmd, err)
+	cmd, err = Verify(Postgres, true, c, "s")
+	add("verify", cmd, err)
+	cmd, err = Stats(Postgres, true, c)
+	add("stats", cmd, err)
+	cmd, err = SetReadOnly(Postgres, true, c, true)
+	add("readonly", cmd, err)
+	cmd, err = CreateUser(Postgres, true, c, "x", "y", "readonly")
+	add("user", cmd, err)
+	cmd, err = DropUser(Postgres, true, c, "x")
+	add("dropuser", cmd, err)
+	cmd, err = SetPassword(Postgres, true, c, "x", "y")
+	add("password", cmd, err)
+	cmds["extensions"], _ = Extensions(Postgres, true, c, false)
+	cmds["available"], _ = Extensions(Postgres, true, c, true)
+	for name, cmd := range cmds {
+		if !slices.Contains(cmd.Env, pgAdminEnv) {
+			t.Errorf("%s does not pin the search_path: %v", name, cmd.Env)
+		}
+	}
+	inv, _ := Inventory(Postgres, true, c)
+	if slices.Contains(inv.Cmd, "postgres") {
+		t.Errorf("the inventory reads the tenant's tables as the superuser: %v", inv.Cmd)
 	}
 }
