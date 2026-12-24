@@ -376,6 +376,7 @@ func (a *Agent) handleExec(ctx context.Context, req *proto.ExecRequest) *proto.E
 }
 
 // dataPath resolves a path relative to the agent data directory, refusing escapes.
+// The check is on the text only: open files below a volume through openRoot.
 func (a *Agent) dataPath(p string) (string, error) {
 	if p == "" {
 		return "", nil
@@ -430,7 +431,9 @@ func (a *Agent) handleRemoveFiles(ctx context.Context, req *proto.RemoveFilesReq
 		if err != nil || clean == filepath.Clean(a.cfg.DataDir) {
 			continue
 		}
-		_ = os.RemoveAll(clean)
+		if err := a.removePath(clean); err != nil {
+			slog.Warn("remove files", "path", clean, "err", err)
+		}
 	}
 	return &proto.GenericReply{}
 }
@@ -637,7 +640,17 @@ func (a *Agent) handleTransfer(ctx context.Context, req *proto.TransferRequest) 
 	}
 	switch req.Method {
 	case http.MethodPut:
-		etags, err := uploadFile(ctx, path, req)
+		root, rel, err := a.openRoot(path, false)
+		if err != nil {
+			return &proto.TransferReply{Error: err.Error()}
+		}
+		defer root.Close()
+		f, err := openRegular(root, rel)
+		if err != nil {
+			return &proto.TransferReply{Error: err.Error()}
+		}
+		defer f.Close()
+		etags, err := uploadFile(ctx, f, req)
 		if err != nil {
 			return &proto.TransferReply{Error: err.Error()}
 		}
@@ -657,10 +670,15 @@ func (a *Agent) handleTransfer(ctx context.Context, req *proto.TransferRequest) 
 		if resp.StatusCode >= 300 {
 			return &proto.TransferReply{Error: fmt.Sprintf("download failed: HTTP %d", resp.StatusCode)}
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		root, rel, err := a.openRoot(path, true)
+		if err != nil {
 			return &proto.TransferReply{Error: err.Error()}
 		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		defer root.Close()
+		if err := root.MkdirAll(filepath.Dir(rel), 0o700); err != nil {
+			return &proto.TransferReply{Error: err.Error()}
+		}
+		f, err := createFile(root, rel, 0o600)
 		if err != nil {
 			return &proto.TransferReply{Error: err.Error()}
 		}
@@ -674,14 +692,9 @@ func (a *Agent) handleTransfer(ctx context.Context, req *proto.TransferRequest) 
 	return &proto.TransferReply{}
 }
 
-// uploadFile PUTs the file to req.URL, or part by part to req.PartURLs (one
+// uploadFile PUTs f to req.URL, or part by part to req.PartURLs (one
 // hour per request) and returns the ETag of every part.
-func uploadFile(ctx context.Context, path string, req *proto.TransferRequest) ([]string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
+func uploadFile(ctx context.Context, f *os.File, req *proto.TransferRequest) ([]string, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return nil, err

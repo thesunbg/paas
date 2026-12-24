@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 var hashedAsset = regexp.MustCompile(`[.-][A-Za-z0-9_-]{8,}\.(js|mjs|css|woff2?|png|jpe?g|gif|svg|webp|avif|ico|map)$`)
@@ -69,7 +70,7 @@ func ServeStatic(w http.ResponseWriter, r *http.Request, root string, spa bool) 
 		errorPage(w, http.StatusNotFound, "Page not found", "")
 		return
 	}
-	f, err := os.Open(full)
+	f, err := openRegular(full)
 	if err != nil {
 		errorPage(w, http.StatusNotFound, "Page not found", "")
 		return
@@ -100,7 +101,7 @@ func ServeStatic(w http.ResponseWriter, r *http.Request, root string, spa bool) 
 	// Precompressed siblings produced by the build (file.br / file.gz).
 	for _, enc := range []struct{ name, ext string }{{"br", ".br"}, {"gzip", ".gz"}} {
 		if strings.Contains(accept, enc.name) {
-			if pf, err := os.Open(full + enc.ext); err == nil {
+			if pf, err := openRegular(full + enc.ext); err == nil {
 				defer pf.Close()
 				h.Set("Content-Encoding", enc.name)
 				w.WriteHeader(status)
@@ -133,6 +134,29 @@ func ServeStatic(w http.ResponseWriter, r *http.Request, root string, spa bool) 
 	if r.Method != http.MethodHead {
 		_, _ = io.Copy(w, f)
 	}
+}
+
+// openRegular opens a regular file only. Build output is untrusted and the proxy
+// runs as root: a device node would serve the host's disk, a FIFO would block
+// (hence O_NONBLOCK). The path is checked before the open, because opening a
+// device can have effects of its own, and the opened file again after it.
+func openRegular(p string) (*os.File, error) {
+	st, err := os.Stat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", p)
+	}
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	if st, err = f.Stat(); err != nil || !st.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("%s is not a regular file", p)
+	}
+	return f, nil
 }
 
 func fileExists(p string) bool {

@@ -131,7 +131,7 @@ func (s *Server) applyInput(svc *store.Service, in *serviceInput) error {
 	}
 	if in.Volumes != nil {
 		for _, v := range *in.Volumes {
-			if v.Name == "" || !strings.HasPrefix(v.Path, "/") || strings.Contains(v.Name, "/") || strings.Contains(v.Name, "..") {
+			if !v.ValidName() || !strings.HasPrefix(v.Path, "/") {
 				return errors.New("volumes need a name and an absolute path")
 			}
 		}

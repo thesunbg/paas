@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -225,6 +226,10 @@ func (s *Server) shipWAL(ctx context.Context, db *store.Database) (stale bool) {
 	return stale
 }
 
+// walFile matches the names PostgreSQL gives to the files it archives: segments
+// (also .partial ones, on a promotion), timeline histories and backup labels.
+var walFile = regexp.MustCompile(`^([0-9A-F]{24}(\.partial|\.[0-9A-F]{8}\.backup)?|[0-9A-F]{8}\.history)$`)
+
 func (s *Server) shipSpool(ctx context.Context, db *store.Database, serviceID string) (stale bool) {
 	in, err := s.firstInstance(ctx, serviceID)
 	if err != nil {
@@ -238,7 +243,9 @@ func (s *Server) shipSpool(ctx context.Context, db *store.Database, serviceID st
 	failed := false
 	for _, name := range strings.Split(out, "\n") {
 		name = strings.TrimSpace(name)
-		if name == "" || strings.HasPrefix(name, ".") { // .tmp: still being written by archive_command
+		// The directory belongs to the tenant and the name becomes a path on the node:
+		// only what PostgreSQL archives is shipped. (.tmp: still being written.)
+		if !walFile.MatchString(name) {
 			continue
 		}
 		file := filepath.Join("volumes", serviceID, "wal", "archive", name)

@@ -437,6 +437,24 @@ func (r *Runtime) runtimeFor(class string) (string, any, error) {
 	return "io.containerd.runc.v2", &options.Options{BinaryName: r.ociBinary}, nil
 }
 
+// volumeDir creates the host directory of a volume and returns it. The kernel
+// follows a symlink in the source of a bind mount, so one is refused here.
+func volumeDir(dataDir, serviceID string, v model.Volume) (string, error) {
+	if !v.ValidName() {
+		return "", fmt.Errorf("invalid volume name %q", v.Name)
+	}
+	host := filepath.Join(dataDir, "volumes", serviceID, v.Name)
+	if err := os.MkdirAll(host, 0o755); err != nil {
+		return "", err
+	}
+	if st, err := os.Lstat(host); err != nil {
+		return "", err
+	} else if !st.IsDir() {
+		return "", fmt.Errorf("volume %q is not a directory on the node", v.Name)
+	}
+	return host, nil
+}
+
 func (r *Runtime) createContainer(ctx context.Context, img client.Image, m *managed) error {
 	req := m.Req
 	dir := r.containerDir(req.ContainerID)
@@ -450,8 +468,8 @@ func (r *Runtime) createContainer(ctx context.Context, img client.Image, m *mana
 	}
 	var volumeDirs []string
 	for _, v := range req.Volumes {
-		host := filepath.Join(r.dataDir, "volumes", req.ServiceID, v.Name)
-		if err := os.MkdirAll(host, 0o755); err != nil {
+		host, err := volumeDir(r.dataDir, req.ServiceID, v)
+		if err != nil {
 			return err
 		}
 		volumeDirs = append(volumeDirs, host)

@@ -142,6 +142,14 @@ func walkTree(dir string, fn func(path string, h *tar.Header) error) error {
 
 // writeTree writes dir to tw. With sum set, every entry is also added to it.
 func writeTree(tw *tar.Writer, dir string, sum *treeSum) error {
+	root, err := os.OpenRoot(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // a volume that was never created: an empty archive
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	return walkTree(dir, func(path string, h *tar.Header) error {
 		if err := tw.WriteHeader(h); err != nil {
 			return err
@@ -154,7 +162,8 @@ func writeTree(tw *tar.Writer, dir string, sum *treeSum) error {
 		if h.Typeflag != tar.TypeReg {
 			return nil
 		}
-		src, err := os.Open(path)
+		// Not by path: the container may be running and swap the file for a link.
+		src, err := openRegular(root, filepath.FromSlash(h.Name))
 		if err != nil {
 			return err
 		}

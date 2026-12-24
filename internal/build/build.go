@@ -184,7 +184,10 @@ func (b *Builder) Build(ctx context.Context, req proto.BuildRequest, log Logger)
 		return proto.BuildReply{Error: "build failed: " + err.Error(), CommitSHA: sha, CommitMessage: msg, Detected: rep.Detected, Prisma: rep.Prisma}
 	}
 	if plan.Static {
-		removeSymlinks(rep.StaticPath, log)
+		if err := removeSpecial(rep.StaticPath, log); err != nil {
+			_ = os.RemoveAll(rep.StaticPath)
+			return proto.BuildReply{Error: "build failed: clean static output: " + err.Error(), CommitSHA: sha, CommitMessage: msg, Detected: rep.Detected, Prisma: rep.Prisma}
+		}
 		if _, err := os.Stat(filepath.Join(rep.StaticPath, "index.html")); err != nil {
 			log("warning: build output has no index.html")
 		}
@@ -333,14 +336,26 @@ func ImageName(serviceID, deploymentID string) string {
 
 var shaRe = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 
-// removeSymlinks deletes symbolic links from a static build output so the edge
-// proxy can never be tricked into serving files outside the site.
-func removeSymlinks(root string, log Logger) {
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err == nil && d.Type()&os.ModeSymlink != 0 {
-			_ = os.Remove(p)
-			log("removed symlink from static output: " + strings.TrimPrefix(p, root))
+// removeSpecial deletes everything but directories and regular files from a
+// static build output: the edge proxy runs as root on the host, so a symlink
+// would serve files outside the site, a device node the host's disk, and a FIFO
+// would block the request that opens it.
+func removeSpecial(root string, log Logger) error {
+	return filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
+		if d.IsDir() || d.Type().IsRegular() {
+			return nil
+		}
+		if err := os.Remove(p); err != nil {
+			return err
+		}
+		what := "special file"
+		if d.Type()&os.ModeSymlink != 0 {
+			what = "symlink"
+		}
+		log("removed " + what + " from static output: " + strings.TrimPrefix(p, root))
 		return nil
 	})
 }
