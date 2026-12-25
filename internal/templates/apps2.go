@@ -192,10 +192,10 @@ var apps2 = []Template{
 	},
 	{
 		ID: "grist", Title: "Grist", Category: "Databases", Website: "https://www.getgrist.com",
-		Description: "Relational spreadsheets: a spreadsheet with the power of a database.",
+		Description: "Relational spreadsheets: a spreadsheet with the power of a database. Private: without an identity provider Grist signs every visitor in as the owner. Set GRIST_OIDC_IDP_ISSUER, GRIST_OIDC_IDP_CLIENT_ID and GRIST_OIDC_IDP_CLIENT_SECRET, then APP_HOME_URL and a domain.",
 		Services: []Service{{
-			Name: "grist", Image: "docker.io/gristlabs/grist:latest", Type: "web", Port: 8484, Size: "medium",
-			Env:     map[string]string{"APP_HOME_URL": "${url}", "GRIST_SESSION_SECRET": "${random}", "GRIST_FORCE_LOGIN": "true"},
+			Name: "grist", Image: "docker.io/gristlabs/grist:latest", Type: "web", Port: 8484, Size: "medium", Private: true,
+			Env:     map[string]string{"GRIST_SESSION_SECRET": "${random}", "GRIST_FORCE_LOGIN": "true"},
 			Inputs:  []EnvInput{{Key: "GRIST_DEFAULT_EMAIL", Required: true, Placeholder: "you@example.com", Hint: "Email of the owner (administrator)"}},
 			Volumes: []model.Volume{vol("data", "/persist")},
 		}},

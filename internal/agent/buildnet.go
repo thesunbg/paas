@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,12 +32,20 @@ func (a *Agent) setupBuildNetwork() error {
 	if !bytes.Contains(toml, []byte(`networkMode = "cni"`)) {
 		return fmt.Errorf("buildkitd.toml has no networkMode = \"cni\": build steps would run on the host network; re-run the installer on this node")
 	}
+	restart, err := a.setupBuildEgress(toml)
+	if err != nil {
+		// Old kernels: builds work as before, but the operator has to know.
+		slog.Error("buildkitd is not confined: a Dockerfile can fetch from private addresses (ADD http://…) on this node", "err", err)
+	}
 	conf, err := a.net.BuildConfList()
 	if err != nil {
 		return err
 	}
 	path := filepath.Join(buildkitDir, "cni.conflist")
 	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, conf) {
+		if restart {
+			return restartBuildkit()
+		}
 		return nil
 	}
 	tmp := path + ".tmp"

@@ -5,6 +5,8 @@ import (
 	"os"
 	"regexp"
 	"strings"
+
+	"github.com/thesunbg/paas/internal/detect"
 )
 
 // vetDockerfile checks a user Dockerfile and rewrites it in place so that every
@@ -16,7 +18,7 @@ import (
 // precede the RUN command. Anything it cannot read with certainty is rejected
 // (fail-closed) rather than guessed at.
 func vetDockerfile(path, scope string) error {
-	data, err := os.ReadFile(path)
+	data, err := detect.ReadFile(path)
 	if err != nil {
 		return err
 	}

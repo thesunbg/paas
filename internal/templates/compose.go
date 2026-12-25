@@ -14,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/thesunbg/paas/internal/model"
+	"github.com/thesunbg/paas/internal/safeyaml"
 )
 
 type composeFile struct {
@@ -94,6 +95,13 @@ func imageEngine(image string) (engine, version string) {
 	return engine, version
 }
 
+// Limits on what a compose file expands to, checked before anything is built from it.
+const (
+	maxComposeServices = 200
+	// MaxEnvFileBytes bounds the env files of a compose file, counted for every service that reads them.
+	MaxEnvFileBytes = 1 << 20
+)
+
 // ParseCompose converts a docker-compose.yml into services and managed databases.
 // Database containers (postgres, mysql/mariadb, mongo, redis) become managed
 // databases; references to them in other services become links or
@@ -101,11 +109,14 @@ func imageEngine(image string) (engine, version string) {
 // each other by those names (DNS search domain of the project).
 func ParseCompose(data []byte, opt ComposeOptions) (*ComposePlan, error) {
 	var f composeFile
-	if err := yaml.Unmarshal(data, &f); err != nil {
+	if err := safeyaml.Unmarshal(data, &f); err != nil {
 		return nil, fmt.Errorf("invalid compose file: %w", err)
 	}
 	if len(f.Services) == 0 {
 		return nil, fmt.Errorf("compose file has no services")
+	}
+	if len(f.Services) > maxComposeServices {
+		return nil, fmt.Errorf("compose file has more than %d services", maxComposeServices)
 	}
 	names := make([]string, 0, len(f.Services))
 	for n := range f.Services {
@@ -149,6 +160,7 @@ func ParseCompose(data []byte, opt ComposeOptions) (*ComposePlan, error) {
 	envOf := map[string]map[string]string{}
 	fileLinks := map[string]map[string]string{}
 	inputs := map[string][]EnvInput{}
+	envBytes := 0
 	for _, name := range names {
 		if dbs[name] {
 			envOf[name] = composeEnv(f.Services[name].Environment, ip)
@@ -161,6 +173,9 @@ func ParseCompose(data []byte, opt ComposeOptions) (*ComposePlan, error) {
 			if from == "" {
 				warn("%s: env file %s is not in the repository; set its variables in the service's environment", name, ref)
 				continue
+			}
+			if envBytes += len(content); envBytes > MaxEnvFileBytes {
+				return nil, fmt.Errorf("the env files of the compose file are larger than %d KB together", MaxEnvFileBytes>>10)
 			}
 			fe, fl, in := fileEnv(content, example, primary, plan, dbs)
 			for k, v := range fe {
@@ -820,7 +835,7 @@ func ensureDB(plan *ComposePlan, dbs map[string]bool, engine string) string {
 // compose file in dir (see EnvFileCandidates), for the build node to send along.
 func ComposeEnvFiles(data []byte, dir string) []string {
 	var f composeFile
-	if yaml.Unmarshal(data, &f) != nil {
+	if safeyaml.Unmarshal(data, &f) != nil {
 		return nil
 	}
 	seen := map[string]bool{}

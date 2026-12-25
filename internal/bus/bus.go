@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -175,10 +176,19 @@ func Publish(nc *nats.Conn, subject string, v any) error {
 	return nc.Publish(subject, data)
 }
 
+// recovered keeps a panic in one request from ending the process, like net/http
+// does; the caller of the request sees a timeout.
+func recovered(subject string) {
+	if p := recover(); p != nil {
+		slog.Error("panic in a request handler", "subject", subject, "panic", p, "stack", string(debug.Stack()))
+	}
+}
+
 // Handle subscribes with a JSON request handler executed in its own goroutine per message.
 func Handle[Req any, Rep any](nc *nats.Conn, subject string, fn func(context.Context, *Req) *Rep) (*nats.Subscription, error) {
 	return nc.Subscribe(subject, func(m *nats.Msg) {
 		go func() {
+			defer recovered(subject)
 			var req Req
 			if err := json.Unmarshal(m.Data, &req); err != nil {
 				slog.Warn("bad request payload", "subject", subject, "err", err)
@@ -202,6 +212,7 @@ func Handle[Req any, Rep any](nc *nats.Conn, subject string, fn func(context.Con
 func HandleQueue[Req any, Rep any](nc *nats.Conn, subject, queue string, fn func(context.Context, *Req) *Rep) (*nats.Subscription, error) {
 	return nc.QueueSubscribe(subject, queue, func(m *nats.Msg) {
 		go func() {
+			defer recovered(subject)
 			var req Req
 			if err := json.Unmarshal(m.Data, &req); err != nil {
 				return

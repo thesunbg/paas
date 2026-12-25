@@ -163,6 +163,7 @@ It authenticates with your SSH agent by default (`--identity ~/.ssh/key` or `--p
 Use `--https` instead of `--email` for automatic HTTPS without an email. Point DNS for `*.apps.example.com` and `paas.apps.example.com` at the server. Changing `--domain` later and re-running the script moves the generated app domains and the GitHub App webhook to the new domain. Then open `https://paas.apps.example.com` and create the administrator account: a setup wizard follows and checks DNS, HTTPS, ports, Git, off-site backups, notifications and a first deploy, with a how-to for each (re-open it from *Settings → System → Setup checklist*). Over SSH, `paas doctor` prints the same checklist. The script installs:
 - containerd 2, crun, runc, the CNI plugins and BuildKit;
 - PostgreSQL for the control-plane state;
+- on build nodes, a firewall around BuildKit itself, so that a Dockerfile (`ADD http://…`) cannot fetch from private addresses. It needs Linux 5.13 and cgroup v2 (Ubuntu 22.04, Debian 12); on older systems builds work without it and `paasd` logs an error at start;
 - zram and kernel tuning;
 - a systemd unit for `paasd`.
 

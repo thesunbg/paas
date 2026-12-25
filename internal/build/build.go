@@ -16,7 +16,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -24,6 +23,7 @@ import (
 	"github.com/thesunbg/paas/internal/detect"
 	"github.com/thesunbg/paas/internal/model"
 	"github.com/thesunbg/paas/internal/proto"
+	"github.com/thesunbg/paas/internal/safeyaml"
 	"github.com/thesunbg/paas/internal/templates"
 )
 
@@ -262,41 +262,53 @@ func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+// maxLogLine is where a longer output line is cut.
+const maxLogLine = 64 << 10
+
 // runStreaming runs a command, forwarding combined output line by line.
 func runStreaming(ctx context.Context, log Logger, dir string, env []string, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), env...)
+	// Children that outlive the command keep its output open: do not wait for them.
+	cmd.WaitDelay = 10 * time.Second
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	cmd.Stderr = pw
-	var tail []string
-	var mu sync.Mutex
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sc := bufio.NewScanner(pr)
-		sc.Buffer(make([]byte, 64*1024), 1024*1024)
-		for sc.Scan() {
-			line := sc.Text()
-			log(line)
-			mu.Lock()
-			tail = append(tail, line)
-			if len(tail) > 5 {
-				tail = tail[1:]
-			}
-			mu.Unlock()
-		}
+		forwardLines(pr, log)
 	}()
 	err := cmd.Run()
 	pw.Close()
 	<-done
 	if err != nil {
-		mu.Lock()
-		defer mu.Unlock()
 		return fmt.Errorf("%s: %v", name, err)
 	}
 	return nil
+}
+
+// forwardLines logs every line of r, cutting long ones. It always reads r to
+// the end: the writer blocks otherwise.
+func forwardLines(r io.Reader, log Logger) {
+	br := bufio.NewReaderSize(r, maxLogLine)
+	for {
+		line, err := br.ReadSlice('\n')
+		text := strings.TrimRight(string(line), "\r\n")
+		if errors.Is(err, bufio.ErrBufferFull) {
+			text += " ... (line cut)"
+			for errors.Is(err, bufio.ErrBufferFull) {
+				_, err = br.ReadSlice('\n')
+			}
+		}
+		if len(line) > 0 {
+			log(text)
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 func writeEnvFile(path string, env map[string]string) error {
@@ -364,7 +376,7 @@ var argRe = regexp.MustCompile(`(?im)^\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)`)
 
 func declaredArgs(dockerfile string) map[string]bool {
 	out := map[string]bool{}
-	data, _ := os.ReadFile(dockerfile)
+	data, _ := detect.ReadFile(dockerfile)
 	for _, m := range argRe.FindAllStringSubmatch(string(data), -1) {
 		out[m[1]] = true
 	}
@@ -444,7 +456,7 @@ func findCompose(src, path string) (*proto.ComposeFile, error) {
 		}
 		full := filepath.Join(src, rel)
 		st, err := os.Lstat(full)
-		if err != nil || !st.Mode().IsRegular() || st.Size() > 256<<10 {
+		if err != nil || !st.Mode().IsRegular() || st.Size() > safeyaml.MaxSize {
 			continue
 		}
 		data, err := os.ReadFile(full)
@@ -456,7 +468,7 @@ func findCompose(src, path string) (*proto.ComposeFile, error) {
 				Build yaml.Node `yaml:"build"`
 			} `yaml:"services"`
 		}
-		if err := yaml.Unmarshal(data, &f); err != nil {
+		if err := safeyaml.Unmarshal(data, &f); err != nil {
 			if path != "" {
 				return nil, fmt.Errorf("invalid compose file %s: %w", path, err)
 			}
@@ -475,6 +487,7 @@ func findCompose(src, path string) (*proto.ComposeFile, error) {
 			continue
 		}
 		cf := &proto.ComposeFile{Path: rel, Content: string(data), Services: names, Files: map[string]string{}}
+		total := 0
 		for _, p := range templates.ComposeEnvFiles(data, filepath.ToSlash(filepath.Dir(rel))) {
 			if p == ".." || strings.HasPrefix(p, "../") {
 				continue
@@ -482,6 +495,9 @@ func findCompose(src, path string) (*proto.ComposeFile, error) {
 			st, err := os.Lstat(filepath.Join(src, p))
 			if err != nil || !st.Mode().IsRegular() || st.Size() > 64<<10 {
 				continue
+			}
+			if total += int(st.Size()); total > templates.MaxEnvFileBytes {
+				break
 			}
 			if b, err := os.ReadFile(filepath.Join(src, p)); err == nil {
 				cf.Files[p] = string(b)

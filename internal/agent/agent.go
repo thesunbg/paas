@@ -63,7 +63,7 @@ type Agent struct {
 	moveIP string      // tests only: the address volume moves use instead of the mesh address
 
 	jobsMu sync.Mutex
-	jobs   map[string]bool // job run IDs being handled (see handleJob), reported in the heartbeat
+	jobs   map[string]string // job run IDs being handled (see handleJob), reported in the heartbeat
 
 	cpuMu       sync.Mutex
 	lastCPU     [2]uint64
@@ -233,6 +233,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			return nil
 		case <-fwTick.C:
 			a.net.EnsureFirewall()
+			a.ensureBuildEgress()
 		case <-tick.C:
 			a.net.EnsureDNS()
 			a.heartbeat(ctx)
@@ -297,14 +298,15 @@ func (a *Agent) applyDNS(data []byte) {
 }
 
 func (a *Agent) heartbeat(ctx context.Context) {
-	hb := proto.Heartbeat{Usage: a.usage(), Containers: a.rt.Statuses(ctx), Jobs: make([]string, 0)}
+	hb := proto.Heartbeat{Usage: a.usage(), Containers: a.rt.Statuses(ctx), Jobs: make([]string, 0), JobContainers: map[string]string{}}
 	subj := proto.SubjNodeHeartbeat(a.nodeID)
 	if a.legacy {
 		hb.NodeID, hb.Token, subj = a.nodeID, a.cfg.ClusterToken, proto.SubjHeartbeat // Legacy: remove when no node has nkey IS NULL (plan 261017-cluster-trust).
 	}
 	a.jobsMu.Lock()
-	for id := range a.jobs {
+	for id, container := range a.jobs {
 		hb.Jobs = append(hb.Jobs, id)
+		hb.JobContainers[id] = container
 	}
 	a.jobsMu.Unlock()
 	sentAt := time.Now() // the lease starts here, not when the ack arrives
@@ -615,9 +617,9 @@ func (a *Agent) handleJob(ctx context.Context, req *proto.RunRequest) *proto.Job
 	defer a.work()()
 	a.jobsMu.Lock()
 	if a.jobs == nil {
-		a.jobs = map[string]bool{}
+		a.jobs = map[string]string{}
 	}
-	a.jobs[req.InstanceID] = true
+	a.jobs[req.InstanceID] = req.ContainerID
 	a.jobsMu.Unlock()
 	defer func() {
 		a.jobsMu.Lock()

@@ -126,8 +126,27 @@ func anyExists(dir string, names ...string) bool {
 	return false
 }
 
+// maxFile is far above any manifest or Dockerfile people write.
+const maxFile = 1 << 20
+
+// ReadFile reads a file of the repository: a regular file of at most 1 MB.
+func ReadFile(p string) ([]byte, error) {
+	st, err := os.Stat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(p))
+	}
+	if st.Size() > maxFile {
+		return nil, fmt.Errorf("%s is larger than %d KB", filepath.Base(p), maxFile>>10)
+	}
+	return os.ReadFile(p)
+}
+
+// readFile is ReadFile for optional files: "" when it cannot be read.
 func readFile(p string) string {
-	b, _ := os.ReadFile(p)
+	b, _ := ReadFile(p)
 	return string(b)
 }
 
