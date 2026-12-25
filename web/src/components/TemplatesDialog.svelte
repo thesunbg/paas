@@ -154,6 +154,9 @@
         <input class="mono" bind:value={domain} placeholder="blog.example.com" spellcheck="false" />
         <span class="hint">{t('Used for the first web service; a generated domain is always added.')}</span>
       </label>
+      {#if picked.services.some((s) => s.setup_first)}
+        <p class="hint">{t('Installed without a public address: press Publish on the service when you are ready to set it up, so that nobody else gets there first.')}</p>
+      {/if}
       <ErrorMsg {error} />
     </form>
   {/if}

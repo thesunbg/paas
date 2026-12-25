@@ -67,6 +67,12 @@ func Detect(dir string, opt Options) (*Plan, error) {
 	if opt.Dockerfile != "" && !filepath.IsLocal(opt.Dockerfile) {
 		return nil, fmt.Errorf("dockerfile %s is outside the repository", opt.Dockerfile)
 	}
+	for name, v := range map[string]string{"install command": opt.Build.InstallCmd, "build command": opt.Build.BuildCmd,
+		"start command": opt.Build.StartCmd, "output directory": opt.Build.OutputDir} {
+		if strings.ContainsAny(v, "\r\n") {
+			return nil, fmt.Errorf("the %s must be one line (join commands with &&)", name)
+		}
+	}
 	if opt.Build.Builder != "auto" {
 		df := opt.Dockerfile
 		if df == "" {
@@ -126,8 +132,27 @@ func anyExists(dir string, names ...string) bool {
 	return false
 }
 
+// maxFile is far above any manifest or Dockerfile people write.
+const maxFile = 1 << 20
+
+// ReadFile reads a file of the repository: a regular file of at most 1 MB.
+func ReadFile(p string) ([]byte, error) {
+	st, err := os.Stat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(p))
+	}
+	if st.Size() > maxFile {
+		return nil, fmt.Errorf("%s is larger than %d KB", filepath.Base(p), maxFile>>10)
+	}
+	return os.ReadFile(p)
+}
+
+// readFile is ReadFile for optional files: "" when it cannot be read.
 func readFile(p string) string {
-	b, _ := os.ReadFile(p)
+	b, _ := ReadFile(p)
 	return string(b)
 }
 
@@ -146,7 +171,12 @@ func exposedPort(path string) int {
 // secretEnv sources build-time environment from a BuildKit secret so values never land in image layers.
 const secretEnv = `if [ -f /run/secrets/paasenv ]; then set -a; . /run/secrets/paasenv; set +a; fi;`
 
-func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'" }
+// shQuote quotes s for a RUN line. A line break would start a new Dockerfile
+// instruction; Detect refuses them in settings, so none is expected here.
+func shQuote(s string) string {
+	s = strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
 
 func runWithEnv(cmd string) string {
 	return "RUN --mount=type=secret,id=paasenv sh -c " + shQuote(secretEnv+" "+cmd)
@@ -749,7 +779,7 @@ func (d *detector) php() (*Plan, error) {
 
 // ---------- Rust ----------
 
-var cargoNameRe = regexp.MustCompile(`(?m)^\s*name\s*=\s*"([^"]+)"`)
+var cargoNameRe = regexp.MustCompile(`(?m)^\s*name\s*=\s*"([A-Za-z0-9_-]+)"`)
 
 func (d *detector) rust() (*Plan, error) {
 	plan := &Plan{Language: "rust", Port: DefaultPort}

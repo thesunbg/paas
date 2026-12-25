@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net/http"
 	"net/mail"
 	"strings"
@@ -64,6 +65,12 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err.Error())
 		return
 	}
+	// The administrator vouches for the address and hands over the password.
+	if err := s.store.VerifyEmail(r.Context(), u.ID); err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	u.EmailVerified = true
 	me := currentUser(r)
 	s.store.Audit(r.Context(), &me.ID, nil, "user.create", u.Email)
 	out := map[string]any{"user": u}
@@ -73,7 +80,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, out)
 }
 
-// PATCH /api/v1/users/{id} {name?, is_admin?, password?, reset_password?, disable_2fa?}
+// PATCH /api/v1/users/{id} {name?, is_admin?, password?, reset_password?, disable_2fa?, verify_email?}
 func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
@@ -89,6 +96,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		Password      string  `json:"password"`
 		ResetPassword bool    `json:"reset_password"`
 		Disable2FA    bool    `json:"disable_2fa"`
+		VerifyEmail   bool    `json:"verify_email"`
 	}
 	if err := decode(r, &in); err != nil {
 		writeError(w, 400, err.Error())
@@ -108,16 +116,25 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	name, admin := u.Name, u.IsAdmin
+	var name *string
 	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
-		name = strings.TrimSpace(*in.Name)
+		n := strings.TrimSpace(*in.Name)
+		name = &n
 	}
-	if in.IsAdmin != nil {
-		admin = *in.IsAdmin
+	err = s.store.UpdateUser(r.Context(), u.ID, name, in.IsAdmin, me.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, 403, "administrator only")
+		return
 	}
-	if err := s.store.UpdateUser(r.Context(), u.ID, name, admin); err != nil {
+	if err != nil {
 		writeError(w, 500, err.Error())
 		return
+	}
+	if in.VerifyEmail {
+		if err := s.store.VerifyEmail(r.Context(), u.ID); err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
 	}
 	out := map[string]any{}
 	if in.ResetPassword || in.Password != "" {
@@ -132,6 +149,13 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		if err := s.store.UpdatePassword(r.Context(), u.ID, string(hash)); err != nil {
 			writeError(w, 500, err.Error())
 			return
+		}
+		// A reset takes the account back: other ways in go too. The holder links them again.
+		if u.ID != me.ID {
+			if err := s.store.UnlinkIdentities(r.Context(), u.ID); err != nil {
+				writeError(w, 500, err.Error())
+				return
+			}
 		}
 	}
 	if in.Disable2FA {

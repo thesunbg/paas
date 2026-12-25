@@ -5,11 +5,13 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -62,8 +64,12 @@ type Agent struct {
 	recvs  volumeRecvs // volume moves being received (volmove.go)
 	moveIP string      // tests only: the address volume moves use instead of the mesh address
 
+	archiving sync.Map // directories being archived
+	execMu    sync.Mutex
+	execs     map[string]int // users' commands running, per container (see execSlot)
+
 	jobsMu sync.Mutex
-	jobs   map[string]bool // job run IDs being handled (see handleJob), reported in the heartbeat
+	jobs   map[string]string // job run IDs being handled (see handleJob), reported in the heartbeat
 
 	cpuMu       sync.Mutex
 	lastCPU     [2]uint64
@@ -220,6 +226,18 @@ func (a *Agent) Run(ctx context.Context) error {
 		update.Confirm(a.cfg.DataDir, Version)
 	}
 	go a.fenceLoop(ctx)
+	go func() {
+		t := time.NewTicker(diskCheckInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				a.checkDisk(ctx)
+			}
+		}
+	}()
 	slog.Info("agent ready", "node", a.cfg.NodeName, "id", a.nodeID, "roles", a.cfg.Roles, "address", a.cfg.NodeAddress)
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
@@ -233,6 +251,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			return nil
 		case <-fwTick.C:
 			a.net.EnsureFirewall()
+			a.ensureBuildEgress()
 		case <-tick.C:
 			a.net.EnsureDNS()
 			a.heartbeat(ctx)
@@ -297,14 +316,15 @@ func (a *Agent) applyDNS(data []byte) {
 }
 
 func (a *Agent) heartbeat(ctx context.Context) {
-	hb := proto.Heartbeat{Usage: a.usage(), Containers: a.rt.Statuses(ctx), Jobs: make([]string, 0)}
+	hb := proto.Heartbeat{Usage: a.usage(), Containers: a.rt.Statuses(ctx), Jobs: make([]string, 0), JobContainers: map[string]string{}}
 	subj := proto.SubjNodeHeartbeat(a.nodeID)
 	if a.legacy {
 		hb.NodeID, hb.Token, subj = a.nodeID, a.cfg.ClusterToken, proto.SubjHeartbeat // Legacy: remove when no node has nkey IS NULL (plan 261017-cluster-trust).
 	}
 	a.jobsMu.Lock()
-	for id := range a.jobs {
+	for id, container := range a.jobs {
 		hb.Jobs = append(hb.Jobs, id)
+		hb.JobContainers[id] = container
 	}
 	a.jobsMu.Unlock()
 	sentAt := time.Now() // the lease starts here, not when the ack arrives
@@ -358,8 +378,58 @@ func (a *Agent) handleStop(ctx context.Context, req *proto.StopRequest) *proto.G
 	return &proto.GenericReply{}
 }
 
+const (
+	maxTenantExecs    = 32 // on the node
+	maxContainerExecs = 8
+	diskCheckInterval = 5 * time.Minute
+)
+
+// execSlot limits the commands that users run through the API: each holds its output in memory.
+func (a *Agent) execSlot(container string) (release func(), ok bool) {
+	a.execMu.Lock()
+	defer a.execMu.Unlock()
+	if a.execs == nil {
+		a.execs = map[string]int{}
+	}
+	n := 0
+	for _, c := range a.execs {
+		n += c
+	}
+	if n >= maxTenantExecs || a.execs[container] >= maxContainerExecs {
+		return nil, false
+	}
+	a.execs[container]++
+	return func() {
+		a.execMu.Lock()
+		defer a.execMu.Unlock()
+		if a.execs[container]--; a.execs[container] <= 0 {
+			delete(a.execs, container)
+		}
+	}, true
+}
+
+// checkDisk evicts containers whose writable layer outgrew the limit, before they fill the node.
+func (a *Agent) checkDisk(ctx context.Context) {
+	if a.cfg.EphemeralMB <= 0 {
+		return
+	}
+	for id, size := range a.rt.OverDisk(ctx, int64(a.cfg.EphemeralMB)<<20) {
+		slog.Warn("disk limit: evicting container", "id", id, "size_mb", size>>20, "limit_mb", a.cfg.EphemeralMB)
+		if err := a.rt.Evict(ctx, id); err != nil {
+			slog.Error("evict", "id", id, "err", err)
+		}
+	}
+}
+
 func (a *Agent) handleExec(ctx context.Context, req *proto.ExecRequest) *proto.ExecReply {
 	var err error
+	if req.Tenant {
+		release, ok := a.execSlot(req.ContainerID)
+		if !ok {
+			return &proto.ExecReply{Error: "too many commands are running in this service or on its node; wait for one to finish"}
+		}
+		defer release()
+	}
 	if req.StdinFile, err = a.dataPath(req.StdinFile); err != nil {
 		return &proto.ExecReply{Error: err.Error()}
 	}
@@ -376,6 +446,7 @@ func (a *Agent) handleExec(ctx context.Context, req *proto.ExecRequest) *proto.E
 }
 
 // dataPath resolves a path relative to the agent data directory, refusing escapes.
+// The check is on the text only: open files below a volume through openRoot.
 func (a *Agent) dataPath(p string) (string, error) {
 	if p == "" {
 		return "", nil
@@ -413,7 +484,7 @@ func (a *Agent) handleLogs(ctx context.Context, req *proto.LogsRequest) *proto.L
 }
 
 func (a *Agent) handleImageGC(ctx context.Context, req *proto.ImageGCRequest) *proto.GenericReply {
-	n, err := a.rt.GCImages(ctx, req.Prefix, req.Keep)
+	n, err := a.rt.GCImages(ctx, req.Prefix, req.Keep, req.Pinned)
 	if err != nil {
 		return &proto.GenericReply{Error: err.Error()}
 	}
@@ -430,7 +501,9 @@ func (a *Agent) handleRemoveFiles(ctx context.Context, req *proto.RemoveFilesReq
 		if err != nil || clean == filepath.Clean(a.cfg.DataDir) {
 			continue
 		}
-		_ = os.RemoveAll(clean)
+		if err := a.removePath(clean); err != nil {
+			slog.Warn("remove files", "path", clean, "err", err)
+		}
 	}
 	return &proto.GenericReply{}
 }
@@ -612,9 +685,9 @@ func (a *Agent) handleJob(ctx context.Context, req *proto.RunRequest) *proto.Job
 	defer a.work()()
 	a.jobsMu.Lock()
 	if a.jobs == nil {
-		a.jobs = map[string]bool{}
+		a.jobs = map[string]string{}
 	}
-	a.jobs[req.InstanceID] = true
+	a.jobs[req.InstanceID] = req.ContainerID
 	a.jobsMu.Unlock()
 	defer func() {
 		a.jobsMu.Lock()
@@ -637,7 +710,17 @@ func (a *Agent) handleTransfer(ctx context.Context, req *proto.TransferRequest) 
 	}
 	switch req.Method {
 	case http.MethodPut:
-		etags, err := uploadFile(ctx, path, req)
+		root, rel, err := a.openRoot(path, false)
+		if err != nil {
+			return &proto.TransferReply{Error: err.Error()}
+		}
+		defer root.Close()
+		f, err := openRegular(root, rel)
+		if err != nil {
+			return &proto.TransferReply{Error: err.Error()}
+		}
+		defer f.Close()
+		etags, err := uploadFile(ctx, f, req)
 		if err != nil {
 			return &proto.TransferReply{Error: err.Error()}
 		}
@@ -651,16 +734,21 @@ func (a *Agent) handleTransfer(ctx context.Context, req *proto.TransferRequest) 
 		}
 		resp, err := http.DefaultClient.Do(hreq)
 		if err != nil {
-			return &proto.TransferReply{Error: err.Error()}
+			return &proto.TransferReply{Error: withoutURL(err).Error()}
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 300 {
 			return &proto.TransferReply{Error: fmt.Sprintf("download failed: HTTP %d", resp.StatusCode)}
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		root, rel, err := a.openRoot(path, true)
+		if err != nil {
 			return &proto.TransferReply{Error: err.Error()}
 		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		defer root.Close()
+		if err := root.MkdirAll(filepath.Dir(rel), 0o700); err != nil {
+			return &proto.TransferReply{Error: err.Error()}
+		}
+		f, err := createFile(root, rel, 0o600)
 		if err != nil {
 			return &proto.TransferReply{Error: err.Error()}
 		}
@@ -674,14 +762,23 @@ func (a *Agent) handleTransfer(ctx context.Context, req *proto.TransferRequest) 
 	return &proto.TransferReply{}
 }
 
-// uploadFile PUTs the file to req.URL, or part by part to req.PartURLs (one
-// hour per request) and returns the ETag of every part.
-func uploadFile(ctx context.Context, path string, req *proto.TransferRequest) ([]string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
+// withoutURL drops the URL from an HTTP client error: a signed one is a credential,
+// and these errors reach notifications and the dashboard.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
 	}
-	defer f.Close()
+	host := "object storage"
+	if u, perr := url.Parse(ue.URL); perr == nil && u.Host != "" {
+		host = u.Host
+	}
+	return fmt.Errorf("%s: %w", host, ue.Err)
+}
+
+// uploadFile PUTs f to req.URL, or part by part to req.PartURLs (one
+// hour per request) and returns the ETag of every part.
+func uploadFile(ctx context.Context, f *os.File, req *proto.TransferRequest) ([]string, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -696,7 +793,7 @@ func uploadFile(ctx context.Context, path string, req *proto.TransferRequest) ([
 		hreq.ContentLength = n
 		resp, err := http.DefaultClient.Do(hreq)
 		if err != nil {
-			return "", err
+			return "", withoutURL(err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 300 {

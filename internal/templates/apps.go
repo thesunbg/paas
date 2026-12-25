@@ -20,9 +20,11 @@ var apps = []Template{
 		ID: "open-webui", Title: "Open WebUI", Category: "AI", Website: "https://openwebui.com",
 		Description: "ChatGPT-style interface for OpenAI-compatible APIs and Ollama. The first account created becomes the admin.",
 		Services: []Service{{
-			Name: "open-webui", Image: "ghcr.io/open-webui/open-webui:main", Type: "web", Port: 8080, Size: "medium",
-			Env:     map[string]string{"WEBUI_SECRET_KEY": "${random}", "WEBUI_URL": "${url}"},
-			Inputs:  []EnvInput{{Key: "OPENAI_API_KEY", Hint: "Optional: an OpenAI (or compatible) API key; can also be added later in the admin settings"}},
+			Name: "open-webui", Image: "ghcr.io/open-webui/open-webui:main", Type: "web", Port: 8080, Size: "medium", SetupFirst: true,
+			Env: map[string]string{"WEBUI_SECRET_KEY": "${random}", "WEBUI_URL": "${url}"},
+			Inputs: []EnvInput{{Key: "OPENAI_API_KEY", Hint: "Optional: an OpenAI (or compatible) API key; can also be added later in the admin settings"},
+				{Key: "WEBUI_ADMIN_EMAIL", Hint: "Optional: creates the admin account at the first start, with the password below"},
+				{Key: "WEBUI_ADMIN_PASSWORD", Hint: "Optional: password of that account"}},
 			Volumes: []model.Volume{vol("data", "/app/backend/data")},
 			Health:  "/health",
 		}},
@@ -60,7 +62,7 @@ var apps = []Template{
 		ID: "memos", Title: "Memos", Category: "Notes", Website: "https://usememos.com",
 		Description: "Lightweight note-taking for quick capture. The first account created becomes the admin.",
 		Services: []Service{{
-			Name: "memos", Image: "docker.io/neosmemo/memos:stable", Type: "web", Port: 5230, Size: "micro",
+			Name: "memos", Image: "docker.io/neosmemo/memos:stable", Type: "web", Port: 5230, Size: "micro", SetupFirst: true,
 			Volumes: []model.Volume{vol("data", "/var/opt/memos")},
 		}},
 	},
@@ -97,9 +99,9 @@ var apps = []Template{
 	},
 	{
 		ID: "mealie", Title: "Mealie", Category: "Productivity", Website: "https://mealie.io",
-		Description: "Recipe manager and meal planner. Sign in with changeme@example.com / MyPassword and change it.",
+		Description: "Recipe manager and meal planner. Sign in with changeme@example.com / MyPassword and change it as soon as it is published.",
 		Services: []Service{{
-			Name: "mealie", Image: "ghcr.io/mealie-recipes/mealie:latest", Type: "web", Port: 9000, Size: "small",
+			Name: "mealie", Image: "ghcr.io/mealie-recipes/mealie:latest", Type: "web", Port: 9000, Size: "small", SetupFirst: true,
 			Env:     map[string]string{"BASE_URL": "${url}", "ALLOW_SIGNUP": "false"},
 			Volumes: []model.Volume{vol("data", "/app/data")},
 		}},
@@ -239,10 +241,9 @@ var apps = []Template{
 	},
 	{
 		ID: "changedetection", Title: "changedetection.io", Category: "Monitoring", Website: "https://changedetection.io",
-		Description: "Watch web pages for changes and get alerts.",
+		Description: "Watch web pages for changes and get alerts. Private: it opens without a password. Add a domain when you are ready to set one (Settings, Password), then set BASE_URL to its address.",
 		Services: []Service{{
-			Name: "changedetection", Image: "ghcr.io/dgtlmoon/changedetection.io:latest", Type: "web", Port: 5000, Size: "small",
-			Env:     map[string]string{"BASE_URL": "${url}"},
+			Name: "changedetection", Image: "ghcr.io/dgtlmoon/changedetection.io:latest", Type: "web", Port: 5000, Size: "small", Private: true,
 			Volumes: []model.Volume{vol("data", "/datastore")},
 		}},
 	},
@@ -287,7 +288,7 @@ var apps = []Template{
 		Description: "Blog and newsletter platform, with MySQL. Open /ghost to create the owner account.",
 		Databases:   []Database{{Name: "ghost", Engine: "mysql"}},
 		Services: []Service{{
-			Name: "ghost", Image: "docker.io/library/ghost:6-alpine", Type: "web", Port: 2368, Size: "small",
+			Name: "ghost", Image: "docker.io/library/ghost:6-alpine", Type: "web", Port: 2368, Size: "small", SetupFirst: true,
 			Env: map[string]string{
 				"url": "${url}", "database__client": "mysql", "database__connection__host": "${db.ghost.host}",
 				"database__connection__port": "${db.ghost.port}", "database__connection__user": "${db.ghost.user}",
@@ -301,7 +302,7 @@ var apps = []Template{
 		Description: "Team chat and collaboration (Slack alternative). The first account created becomes the admin.",
 		Databases:   []Database{{Name: "mattermost", Engine: "postgres"}},
 		Services: []Service{{
-			Name: "mattermost", Image: "docker.io/mattermost/mattermost-team-edition:latest", Type: "web", Port: 8065, Size: "medium", HealthTimeout: 420,
+			Name: "mattermost", Image: "docker.io/mattermost/mattermost-team-edition:latest", Type: "web", Port: 8065, Size: "medium", HealthTimeout: 420, SetupFirst: true,
 			Env: map[string]string{
 				"MM_SQLSETTINGS_DRIVERNAME": "postgres", "MM_SQLSETTINGS_DATASOURCE": "${db.mattermost.url}&connect_timeout=10",
 				"MM_SERVICESETTINGS_SITEURL": "${url}",

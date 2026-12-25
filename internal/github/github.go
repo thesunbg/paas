@@ -186,6 +186,7 @@ func (c *Client) JWT() (string, error) {
 type Installation struct {
 	ID      int64 `json:"id"`
 	Account struct {
+		ID    int64  `json:"id"`
 		Login string `json:"login"`
 		Type  string `json:"type"`
 	} `json:"account"`
@@ -332,6 +333,58 @@ func (c *Client) UserInstallationIDs(ctx context.Context, userToken string) (map
 		ids[in.ID] = true
 	}
 	return ids, nil
+}
+
+// UserAdministers checks that the user behind the token controls an installation:
+// it is on their own account, or they administer every repository it covers (as an
+// organization owner does, or whoever installed it on their own repositories).
+func (c *Client) UserAdministers(ctx context.Context, userToken string, inst *Installation) error {
+	refused := fmt.Errorf("connecting %s needs its GitHub owner, or an administrator of every repository the app is installed on", inst.Account.Login)
+	if inst.Account.Type == "User" {
+		var u User
+		if err := do(ctx, http.MethodGet, API+"/user", "token "+userToken, nil, &u); err != nil {
+			return err
+		}
+		if u.ID != 0 && u.ID == inst.Account.ID {
+			return nil
+		}
+	}
+	tok, err := c.Token(ctx, inst.ID)
+	if err != nil {
+		return err
+	}
+	var all struct {
+		Total int `json:"total_count"`
+	}
+	if err := do(ctx, http.MethodGet, API+"/installation/repositories?per_page=1", "token "+tok, nil, &all); err != nil {
+		return err
+	}
+	admin := 0
+	for page := 1; page <= 100; page++ {
+		var out struct {
+			Repositories []struct {
+				Permissions struct {
+					Admin bool `json:"admin"`
+				} `json:"permissions"`
+			} `json:"repositories"`
+		}
+		if err := do(ctx, http.MethodGet, fmt.Sprintf("%s/user/installations/%d/repositories?per_page=100&page=%d", API, inst.ID, page), "token "+userToken, nil, &out); err != nil {
+			return err
+		}
+		for _, r := range out.Repositories {
+			if !r.Permissions.Admin {
+				return refused
+			}
+			admin++
+		}
+		if len(out.Repositories) < 100 {
+			break
+		}
+	}
+	if admin == 0 || admin < all.Total {
+		return refused
+	}
+	return nil
 }
 
 // User is the GitHub account behind a user token.

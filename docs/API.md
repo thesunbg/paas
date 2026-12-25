@@ -1,11 +1,16 @@
 # REST API
 
-Base URL: `http://<control-plane>:8080/api/v1` (the dashboard domain proxies to it too).
+Base URL: `https://<dashboard domain>/api/v1`. The control plane itself listens on `:8080` without TLS: on an
+installation with HTTPS it answers there only to the edge proxies, to the server itself (`127.0.0.1`) and to load
+balancers that send `X-Forwarded-Proto: https`; others are sent to the https address (`PAAS_ALLOW_PLAIN_HTTP=true` turns this off).
 
 Authentication, any of:
 - `Authorization: Bearer <token>` — a session token from `/auth/login` or an API token (`paas_…`) from `/tokens`.
-- Cookie `paas_session` (set by login/register; used by the dashboard). Cookie-authenticated non-GET requests must be same-origin.
+- Cookie `paas_session`, over HTTPS `__Host-paas_session` (set by login/register; used by the dashboard). Cookie-authenticated non-GET requests must be same-origin.
 - `?access_token=<token>` query parameter, only on the `…/logs/stream` routes (for `EventSource`); other routes ignore it.
+
+Requests that create or change credentials (`/tokens` POST, `/me/password`, `/me/2fa/*`, linking and unlinking GitHub or
+SSO accounts) need a session: API tokens get 403.
 
 Errors are `{"error": "message"}` with a 4xx/5xx status.
 
@@ -16,7 +21,7 @@ AI agents can also use the [MCP endpoint](MCP.md) at `POST /mcp` (same API token
 | Method | Path | Body | Response |
 |---|---|---|---|
 | GET | `/setup` | | `{needs_setup, allow_signup, base_domain, github_login, sso: [{slug, name}]}` (no auth) |
-| POST | `/auth/register` | `{email, password, name}` | `{user, token}`. The first user becomes administrator; later signups need `allow_signup` |
+| POST | `/auth/register` | `{email, password, name, setup_token?}` | `{user, token}`. The first user becomes administrator and needs `setup_token` (in `<data dir>/setup-token` on the server); later signups need `allow_signup` |
 | POST | `/auth/login` | `{email, password}` | `{user, token}`. 403 `{error, sso}` when single sign-on is enforced for the email's domain |
 | POST | `/auth/logout` | | |
 | GET | `/me` | | `{user, teams: [{id, name, slug, role}], setup_pending?}`; `setup_pending` (administrators only) is true until the setup wizard is finished or skipped (an instance that already ran apps before the wizard existed starts with it skipped) |
@@ -30,7 +35,7 @@ AI agents can also use the [MCP endpoint](MCP.md) at `POST /mcp` (same API token
 | Method | Path | Body |
 |---|---|---|
 | GET/POST | `/teams` | `{name}` |
-| GET/POST | `/teams/{team}/members` | `{email, role}` (role: admin, developer, viewer). Unknown emails get an account; the response contains `temporary_password` |
+| GET/POST | `/teams/{team}/members` | `{email, role}` (role: admin, developer, viewer). Unknown emails get an account; the response contains `temporary_password`. 409 with `code: "email_unverified"` when the account exists but its holder never proved to own the address: check with them, then repeat with `allow_unverified: true` |
 | DELETE | `/teams/{team}/members/{user}` | |
 | GET/POST | `/teams/{team}/projects` | `{name}`. GET items include `services`, `running`, `databases` counts |
 | GET | `/teams/{team}/git-credentials` | viewer+. `{credentials: [{id, provider, host, username, name, created_at, updated_at}], providers}`; tokens are never returned |
@@ -79,13 +84,14 @@ Create body:
 |---|---|---|
 | GET | `/services/{id}` | `{service, project, domains, urls, instances, deployments, databases, webhook_url, webhook_secret, git_provider, internal_host, recommendation, tuning_env}`. `webhook_url` is the endpoint for the repository's provider |
 | GET | `/services/{id}/webhook` | developer+. `{provider, url, secret, urls: {github, gitlab, gitea, bitbucket}}` |
+| POST | `/services/{id}/webhook/rotate` | developer. Replaces the webhook secret (the old one stops working at once) → same answer as GET |
 | PATCH | `/services/{id}` | same fields as create (partial). Runtime changes trigger a rolling restart |
 | DELETE | `/services/{id}` | |
 | POST | `/services/{id}/deploy` | `{commit_sha?}` → deployment (202) |
 | POST | `/services/{id}/restart` | rolls the current artifact again |
 | POST | `/services/{id}/stop`, `/start` | |
 | POST | `/services/{id}/scale` | `{replicas}` |
-| GET/POST | `/services/{id}/volume-backups` | off-site archives of the service's volumes (`volume_backup_hours` in the spec: 0 = daily, negative = off); POST backs up now |
+| GET/POST | `/services/{id}/volume-backups` | off-site archives of the service's volumes (`volume_backup_hours` in the spec: 0 = daily, negative = off); POST backs up now (409 while one of the service or the team runs) |
 | POST | `/services/{id}/recover` | `{backup_id?, allow_empty, node?}` admin, only while the service's node is unreachable (offline, or no heartbeat for a minute; a cordoned node that still reports is not): restores it on another node (`node`: id or name, default the online worker with the most free memory) from a volume backup (default the newest off-site one), or with empty volumes. 202 `{node, backup, move, rpo_at}`: `rpo_at` is the backup's time, writes after it are lost. Runs in the background as a `restore` in `GET /services/{id}/move` |
 | GET | `/services/{id}/move` | viewer. `{active, history: [move], movable, reason, node: {id, name, online}, targets: [{id, name, memory_available_mb}]}` (`targets` only for team admins). A move is `{id, kind: move|restore, from_node, to_node, phase: pending|stopping|copying|verifying|switching|starting|done|failed|aborted, prev_status, abort_requested, backup_id, rpo_at, bytes, files, digest, retain_days, error, requested_by, created_at, updated_at, finished_at}` |
 | POST | `/services/{id}/move` | `{node?, retain_days?, confirm_downtime: true}` admin: moves a service with volumes to another online worker (default: most free memory). The service stops, its volumes stream from node to node over the WireGuard mesh (one-time token, mesh addresses only), are checked (bytes, entries, SHA-256 of the tree), it starts on the new node and routes follow; downtime ≈ copy + check + start. Any failure before the switch (or no start on the new node within 5 min) leaves it running on the old node. The old copy is removed `retain_days` (default 7, max 90) after success. 202 move; 409 when one is running, the node is offline (use `recover`), or for databases, platform and preview services |
@@ -93,7 +99,9 @@ Create body:
 | GET | `/services/{id}/deployments` | latest 50 |
 | GET/PUT | `/services/{id}/env` | GET → `{vars, linked}`. PUT `{vars: {K: V}, replace?: bool, restart?: bool}` |
 | DELETE | `/services/{id}/env/{key}` | |
-| GET/POST | `/services/{id}/domains` | `{hostname}` |
+| GET/POST | `/services/{id}/domains` | `{hostname}` → `{id, hostname, is_generated, verified, published, txt_name?, txt_value?}`. Only verified and published domains are served. A custom domain added by a non-administrator is unverified until its DNS holds the TXT record `txt_name` = `txt_value` (a token of the team); 409 when another service has the hostname verified. An unverified claim does not block others: the first to verify keeps the name |
+| POST | `/services/{id}/domains/{domainId}/verify` | developer. Looks the TXT record up now → the domain; 409 when it is not there (yet). The platform also looks by itself every 5 minutes during the first 7 days |
+| POST | `/services/{id}/publish` | developer. Starts serving a service installed from a template whose first visitor becomes the administrator (`setup_first`): its domains are reserved with `published: false` until then → the domains |
 | DELETE | `/services/{id}/domains/{domainId}` | |
 | GET | `/services/{id}/logs?tail=300` | `[{instance, lines: []}]` runtime logs |
 | GET | `/services/{id}/logs/stream` | Server-Sent Events, `event: log` |
@@ -109,7 +117,7 @@ Service `status`: `created`, `deploying`, `running`, `sleeping`, `stopped`, `fai
 | GET | `/deployments/{id}` | `{deployment, service}` |
 | GET | `/deployments/{id}/logs?after=<id>` | `[{id, ts, line}]` build + deploy log |
 | GET | `/deployments/{id}/logs/stream` | SSE: `event: log` lines, final `event: done` with the status |
-| POST | `/deployments/{id}/rollback` | redeploys that artifact |
+| POST | `/deployments/{id}/rollback` | redeploys that artifact. 400 for a deployment that never went live. Under the scan policy `block` the image needs a completed scan that the current policy accepts; it is scanned again when there is none |
 | POST | `/deployments/{id}/cancel` | queued only |
 | POST | `/deployments/{id}/diagnose` | developer+. `{refresh?}` → `{summary, likely_cause, suggested_fixes[], provider, model, created_at, cached}`: asks the configured AI provider to explain the failure from the redacted log tail, app output and error. Suggestions only. Cached per deployment (`refresh` asks again); 400 when no provider is set, 409 while the deployment runs, 429 over 30 per user per hour, 504 when the model times out |
 | GET | `/deployments/{id}/diagnosis` | `{enabled, diagnosis}`: whether AI diagnosis is configured and the cached answer (or `null`) |
@@ -144,8 +152,9 @@ MySQL 8.4 authenticates with `caching_sha2_password` (`mysql_native_password` is
 | DELETE | `/databases/{id}` | |
 | POST | `/databases/{id}/links` | `{service_id, env_name?, restart?}` |
 | DELETE | `/databases/{id}/links/{serviceId}` | |
-| GET/POST | `/databases/{id}/backups` | POST runs a backup now |
-| POST | `/databases/{id}/backups/{backupId}/restore` | |
+| POST | `/databases/{id}/password` | team `admin`: new main password `{username, password, url, restarting}`. The old one and the sessions opened with it end at once; linked services, the pooler, the standby, the DB studio and env vars that hold the old password follow. Redis and MongoDB servers restart (`restarting: true`, status `upgrading`). 409 while a backup, restore or another operation runs. Rotate it when someone who knew it leaves the team |
+| GET/POST | `/databases/{id}/backups` | POST runs a backup now. 409 while a backup or restore of the database runs, or when too many backups run at once (4 on the platform, 2 per team). A dump gives up after waiting 60 s for a locked table |
+| POST | `/databases/{id}/backups/{backupId}/restore` | 409 while a backup or restore runs, and while the database is read-only over its quota |
 | POST | `/databases/{id}/backups/verify` | restores the newest backup into a scratch database, checks it, drops it (also runs weekly by itself) |
 | POST | `/databases/{id}/recover` | `{allow_empty}` admin, only while the server's node is offline: a new server on another node from the newest off-site dump. Shared servers: platform admin, recreates the server and restores every database on it. 202 |
 | POST | `/databases/{id}/upgrade` | `{size?}` shared → dedicated |
@@ -207,7 +216,7 @@ Database `status`: `provisioning`, `ready`, `failed`, `upgrading`, `deleting`.
 
 ## Webhooks
 
-`POST /webhooks/github/{serviceId}` — configure it in GitHub (content type `application/json`, secret = the service `webhook_secret`, event `push`). Pushes to the service branch deploy automatically; `root_dir` limits deploys to changes under that folder.
+`POST /webhooks/github/{serviceId}` — configure it in GitHub (content type `application/json`, secret = the service `webhook_secret`, event `push`). Pushes to the service branch deploy automatically; `root_dir` limits deploys to changes under that folder. The pushed commit is only built when it is on that branch (within its last 1000 commits); `POST /services/{id}/deploy` with a `commit_sha` builds any commit.
 
 The same push and preview behaviour for other hosts, all with the service `webhook_secret`:
 
@@ -225,10 +234,10 @@ Pull / merge requests from forks never get previews. Bitbucket pushes carry no f
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/api/v1/databases/{id}/public` | `{enabled, allowed_cidrs}`: external access on `db.<base domain>:<port>` (ports `PAAS_DB_PORT_MIN`–`MAX`, default 20000–20999). PostgreSQL TLS via SSLRequest (`sslmode=require`), Redis `rediss://`, MongoDB `tls=true` when HTTPS is on |
+| POST | `/api/v1/databases/{id}/public` | `{enabled, allowed_cidrs}`: external access on `db.<base domain>:<port>` (ports `PAAS_DB_PORT_MIN`–`MAX`, default 20000–20999). Dedicated databases only: a shared server's port would lead to every database on it. A released port is kept from other teams for 30 days as long as another one is free. PostgreSQL TLS via SSLRequest (`sslmode=require`), Redis `rediss://`, MongoDB `tls=true` when HTTPS is on |
 | POST | `/api/v1/projects/{id}/databases` | `version` picks the engine version, matched exactly against `/api/v1/sizes` → `engines.<engine>.versions` (unknown → 400). A version past its end of life → 409; one within 180 days of it is created and the 201 body carries `warning`. Shared databases of one version share a server |
 | GET | `/api/v1/databases/{id}/metrics?hours=24` | size and connections per minute (7 days), quota, read-only flag |
-| PUT | `/api/v1/databases/{id}/quota` | administrators: `{quota_mb}` (0 = default: shared 1 GB, dedicated by size). Over quota PostgreSQL is read-only, MySQL and MariaDB lose write privileges |
+| PUT | `/api/v1/databases/{id}/quota` | administrators: `{quota_mb}` (0 = default: shared 1 GB, dedicated by size). Over quota a database is read-only until it is under 90% of it: rows can be read and deleted, tables dropped and truncated, nothing added, by any of its users. PostgreSQL gives the space of deleted rows back with `VACUUM FULL`. On a dedicated server, where the main account administers the server, this is a setting it can override |
 | POST | `/api/v1/databases/{id}/pooler` | `{enabled}` PgBouncer (transaction mode); linked services get `<ENV>_POOLED` |
 | PUT | `/api/v1/databases/{id}/size` | `{size}` resize a dedicated server in place |
 | GET/POST | `/api/v1/databases/{id}/users` | extra users `{name, role: readonly\|readwrite}` (PostgreSQL, MySQL, MariaDB) |
@@ -245,16 +254,17 @@ Pull / merge requests from forks never get previews. Bitbucket pushes carry no f
 |---|---|---|
 | GET | `/api/v1/users` | All accounts with team counts |
 | POST | `/api/v1/users` | `{email, name?, password?, is_admin?}`; without a password one is generated and returned once |
-| PATCH | `/api/v1/users/{id}` | `{name?, is_admin?, password?, reset_password?, disable_2fa?}` |
-| DELETE | `/api/v1/users/{id}` | |
+| PATCH | `/api/v1/users/{id}` | `{name?, is_admin?, password?, reset_password?, disable_2fa?, verify_email?}`; `verify_email` confirms that the account belongs to the owner of its address. A password reset signs the account out everywhere and removes its API tokens and linked GitHub and SSO accounts |
+| DELETE | `/api/v1/users/{id}` | 409 while a team with projects has no other member |
 
 ## Sign in with GitHub
 
 Uses the GitHub App's user authorization (no separate OAuth app). `GET /api/v1/auth/github` starts it;
 GitHub returns to the app callback URL. Accounts are matched by linked GitHub id, then by verified email;
 otherwise a new account is created when sign-up is open. Accounts with 2FA finish with
-`POST /api/v1/auth/github/2fa {pending, code}`. Signed-in users link with `GET /api/v1/me/github/link`
-and unlink with `DELETE /api/v1/me/github`.
+`POST /api/v1/auth/github/2fa {pending, code}`. Signed-in users link with `POST /api/v1/me/github/link`
+(returns `{url}` to open) and unlink with `DELETE /api/v1/me/github`, which also ends the sessions opened through GitHub.
+Administrators, accounts linked to another GitHub user and accounts that were unlinked are never linked by email alone.
 
 ## Single sign-on (OpenID Connect)
 
@@ -268,21 +278,24 @@ refetched on key rotation), `iss`, `aud`, `azp`, `exp` and `nonce` are checked.
 | GET | `/api/v1/auth/oidc/{slug}` | starts a sign-in (no auth); the callback redirects to `/#/` with a session cookie, or to `/#/login?sso_error=…` / `?sso_2fa=<pending>` |
 | POST | `/api/v1/auth/2fa` | `{pending, code}` finishes an SSO or GitHub sign-in when the account has 2FA and the provider does not skip it |
 | GET | `/api/v1/me/oidc` | providers linked to the signed-in account `[{provider_id, provider_slug, provider_name, email, created_at}]` |
-| GET | `/api/v1/me/oidc/{slug}/link` | links the provider to the signed-in account (browser redirect) |
+| POST | `/api/v1/me/oidc/{slug}/link` | starts linking the provider to the signed-in account; returns `{url}` to open in the same browser |
 | DELETE | `/api/v1/me/oidc/{slug}` | unlinks it (refused when it is the only way in under enforced SSO) |
 | GET | `/api/v1/admin/oidc` | `{providers, redirect_uri}`; the client secret is never returned (`has_secret`) |
 | POST | `/api/v1/admin/oidc` | `{name, slug?, issuer, client_id, client_secret?, scopes?, enabled?, trusted_domains?, allowed_domains?, enforce_domains?, auto_provision?, default_team_id?, default_role?, groups_claim?, group_roles?: [{group, team_id, role}], skip_totp?}`; discovery is checked first. 201 |
 | PATCH | `/api/v1/admin/oidc/{id}` | same fields, all optional; an empty `client_secret` keeps the stored one |
-| DELETE | `/api/v1/admin/oidc/{id}` | removes the provider and its links |
+| DELETE | `/api/v1/admin/oidc/{id}` | removes the provider, its links and the sessions opened through it |
 
 Which account an identity signs in to: a linked identity (provider + `sub`) signs in to its account.
 Otherwise the provider must report `email_verified: true`; an existing account with that email is
 linked automatically only when the domain is in `trusted_domains` and the account is not an
-administrator — anything else must be linked from a signed-in session. Unknown users get an account
+administrator — anything else must be linked from a signed-in session. If nobody had proven to own
+the address of that account (`email_verified: false`: it was made with open sign-up), the link hands
+it over: its password, 2FA, sessions, API tokens and linked accounts are removed first. Unknown users get an account
 only with `auto_provision` (added to `default_team_id` with `default_role`). `allowed_domains` limits
 every sign-in to verified emails in those domains. `group_roles` sets team roles from the groups claim
 at each sign-in (highest role wins; owners untouched; memberships are not removed). `skip_totp`
-(default true) trusts the provider's MFA; turn it off to ask accounts with 2FA for their code.
+(default false) trusts the provider's MFA: accounts with 2FA here are not asked for their code. Changing `issuer`
+removes the provider's links; that, disabling it, or newly enforcing a domain signs out the sessions it no longer allows.
 `enforce_domains` refuses password and GitHub sign-in (and sign-up) for those domains, except for the
 instance owner (the first administrator), whose password stays as a break-glass login; API tokens keep working.
 
@@ -348,6 +361,7 @@ every change to the team, administrators' and bulk installs included.
 limits: the worst case, which also covers best-effort instances that reserve nothing),
 `max_cpu_millis` (sum of CPU requests), `max_disk_mb` (database storage quotas; twice with an HA
 standby; service volumes are unsized and not counted), `max_previews`, `max_domains` (custom domains).
+Without a `max_previews` quota a service has at most 10 previews, and a team that is not owned by an administrator at most as many as it may have services.
 A service counts its replicas (the autoscaling maximum when higher; one for a cron job, none for a
 static site); stopped and sleeping services keep counting.
 
@@ -376,7 +390,7 @@ their GitHub accounts/organizations and pick repositories from a list.
 | GET | `/api/v1/github/app/callback` | GitHub redirects here after creating the app (stores its keys encrypted) |
 | DELETE | `/api/v1/github/app` | Admin. Forget the app and the installations linked to it (teams connect their GitHub accounts again to the next app); delete the app on GitHub too |
 | GET | `/api/v1/teams/{team}/github` | Connected installations and a signed `install_url` |
-| GET | `/api/v1/github/installed` | GitHub redirects here after installing; the OAuth code proves the user can access the installation |
+| GET | `/api/v1/github/installed` | GitHub redirects here after installing. Accepted only in the browser and session that asked for `install_url`, from the owner of the GitHub account or an administrator of every repository of the installation; an installation of another team must be disconnected there first |
 | GET | `/api/v1/teams/{team}/github/repos` | Repositories granted to the team's installations |
 | GET | `/api/v1/teams/{team}/github/branches?installation_id=&repo=owner/name` | Branches |
 | DELETE | `/api/v1/teams/{team}/github/installations/{id}` | Team admin. Unlink |
@@ -389,7 +403,7 @@ receives pushes and pull requests through the app webhook (no per-repository web
 ## Advanced features
 
 ### Service fields (create / PATCH)
-- `"type": "cron"` with `"schedule": "*/15 * * * *"` (UTC, 5 fields or `@daily`/`@hourly`…), `"job_timeout_sec": 3600`, `"command": [...]`. Cron services get no domain and no replicas.
+- `"type": "cron"` with `"schedule": "*/15 * * * *"` (UTC, 5 fields or `@daily`/`@hourly`…), `"job_timeout_sec": 3600` (at most 43200), `"command": [...]`. Cron services get no domain and no replicas.
 - `"previews": true` — every pull request targeting the service branch gets its own service (`<slug>-pr-<n>`, URL `<slug>-pr-<n>-<project>.<base>`), sleeping when idle, deleted when the PR closes. Needs the webhook with pull / merge request events (GitHub, GitLab, Gitea / Forgejo or Bitbucket).
 - `"autoscale": {"enabled": true, "min": 1, "max": 5, "target_cpu_percent": 70, "target_rps": 50}`.
 - `GET /services/{id}` additionally returns `previews` (list of services with `parent_id`/`preview_pr`) and `next_run` (cron).
@@ -397,7 +411,7 @@ receives pushes and pull requests through the app webhook (no per-repository web
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/services/{id}/run` | start a cron job now → job run (202) |
+| POST | `/services/{id}/run` | start a cron job now → job run (202); 409 while a run is in progress |
 | GET | `/services/{id}/runs` | `[{id, status: running|succeeded|failed, exit_code, output, trigger: schedule|manual, started_at, finished_at}]` |
 | GET | `/services/{id}/metrics?hours=6` | `{points: [{ts, instances, memory_mb, cpu_millis, requests, errors_5xx, net_rx_bytes, net_tx_bytes}], rps_5m, errors_5m, traffic}` (one point per minute; `net_*` = bytes received/sent by the containers during that minute). `traffic`: `{daily: [{day, rx_bytes, tx_bytes}], rx_30d, tx_30d, rx_today, tx_today, since?, tz}` (UTC days, kept 90 days) |
 | GET | `/nodes/{id}/metrics` | `[{ts, cpu_percent, memory_used_mb, memory_committed_mb, net_rx_bytes, net_tx_bytes}]` (24 h; traffic of the physical interfaces). `GET /nodes` also carries `usage.net_rx_bps`/`net_tx_bps` (now) and `traffic` (as above) per node |
@@ -406,7 +420,7 @@ receives pushes and pull requests through the app webhook (no per-repository web
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/templates` | `[{id, title, description, category, services, databases}]` |
-| POST | `/projects/{id}/templates/{templateId}` | `{domain?}` → `{services, databases}`; databases are provisioned first |
+| POST | `/projects/{id}/templates/{templateId}` | `{domain?}` → `{services, databases}`; databases are provisioned first. 400 when `domain` is taken. Services with `setup_first` start unpublished, see `/services/{id}/publish` |
 | POST | `/projects/{id}/compose` | `{compose: "<yaml>"}` → `{services, warnings}`. Image services only; named volumes kept; services reach each other by compose name |
 
 ### Notifications (per team)

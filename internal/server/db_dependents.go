@@ -89,7 +89,16 @@ func (s *Server) envDependents(ctx context.Context, db *store.Database, host, ol
 // those that run unless they are in skip (the caller starts them itself). It returns the
 // services whose env changed.
 func (s *Server) retargetEnv(ctx context.Context, ids []string, oldHost, newHost string, skip map[string]bool) []string {
-	if oldHost == "" || newHost == "" || oldHost == newHost {
+	changed := s.replaceEnv(ctx, ids, oldHost, newHost, skip)
+	if len(changed) > 0 {
+		slog.Info("database host changed: env updated", "services", changed, "from", oldHost, "to", newHost)
+	}
+	return changed
+}
+
+// replaceEnv is retargetEnv for any value; the values are not logged.
+func (s *Server) replaceEnv(ctx context.Context, ids []string, old, fresh string, skip map[string]bool) []string {
+	if old == "" || fresh == "" || old == fresh {
 		return nil
 	}
 	var changed []string
@@ -101,11 +110,11 @@ func (s *Server) retargetEnv(ctx context.Context, ids []string, oldHost, newHost
 		n := 0
 		for _, v := range vars {
 			plain, err := s.box.Decrypt(v.ValueEnc)
-			if err != nil || !strings.Contains(plain, oldHost) {
+			if err != nil || !strings.Contains(plain, old) {
 				continue
 			}
-			if err := s.store.SetEnvVar(ctx, id, v.Key, s.box.MustEncrypt(strings.ReplaceAll(plain, oldHost, newHost))); err != nil {
-				slog.Warn("retarget env var", "service", id, "key", v.Key, "err", err)
+			if err := s.store.SetEnvVar(ctx, id, v.Key, s.box.MustEncrypt(strings.ReplaceAll(plain, old, fresh))); err != nil {
+				slog.Warn("update env var", "service", id, "key", v.Key, "err", err)
 				continue
 			}
 			n++
@@ -118,12 +127,11 @@ func (s *Server) retargetEnv(ctx context.Context, ids []string, oldHost, newHost
 		if err != nil {
 			continue
 		}
-		slog.Info("database host changed: env updated", "service", svc.Slug, "from", oldHost, "to", newHost, "vars", n)
 		if skip[id] || svc.CurrentDeploymentID == nil || svc.Status != model.StatusRunning {
 			continue
 		}
 		if _, err := s.restartService(ctx, svc, nil); err != nil {
-			slog.Warn("restart after database host change", "service", svc.Slug, "err", err)
+			slog.Warn("restart after a database change", "service", svc.Slug, "err", err)
 		}
 	}
 	return changed

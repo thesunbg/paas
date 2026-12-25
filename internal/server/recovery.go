@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path"
+	"slices"
 	"time"
 
 	"github.com/thesunbg/paas/internal/databases"
@@ -70,37 +71,76 @@ func volumeBackupDue(svc *store.Service, last *store.VolumeBackup) bool {
 	return time.Since(last.CreatedAt) > time.Duration(hours)*time.Hour
 }
 
-// volumeBackupTick runs every minute on the leader; one backup at a time.
+// volumeRetry is how long a service whose volume backup failed waits for the next try.
+const volumeRetry = time.Hour
+
+// volumeBackupTick runs every minute on the leader and starts the backups that are
+// due, the longest overdue first. One that cannot start does not hold up the others.
 func (s *Server) volumeBackupTick(ctx context.Context) {
-	if !s.storage().Enabled() || !s.volBackupMu.TryLock() {
+	if !s.storage().Enabled() {
 		return
 	}
 	svcs, err := s.store.AllServices(ctx)
 	if err != nil {
-		s.volBackupMu.Unlock()
 		return
 	}
+	type job struct {
+		svc  *store.Service
+		last time.Time // zero: never
+	}
+	var due []job
 	for i := range svcs {
 		svc := &svcs[i]
-		if svc.Status != model.StatusRunning {
+		if svc.Status != model.StatusRunning || hiddenService(svc) || len(svc.Spec.Volumes) == 0 || s.volumeBackupWaits(svc.ID) {
 			continue
 		}
 		last, _ := s.store.LastVolumeBackup(ctx, svc.ID)
 		if !volumeBackupDue(svc, last) {
 			continue
 		}
+		if _, err := s.firstInstance(ctx, svc.ID); err != nil {
+			continue // between two instances, or a type that has none (cron)
+		}
+		j := job{svc: svc}
+		if last != nil {
+			j.last = last.CreatedAt
+		}
+		due = append(due, j)
+	}
+	slices.SortStableFunc(due, func(a, b job) int { return a.last.Compare(b.last) })
+	for _, j := range due {
+		release, err := s.startVolumeBackup(ctx, j.svc)
+		if err != nil {
+			continue
+		}
 		go func() {
-			defer s.volBackupMu.Unlock()
-			if _, err := s.backupVolumes(context.WithoutCancel(ctx), svc); err != nil {
-				slog.Warn("volume backup", "service", svc.Slug, "err", err)
+			defer release()
+			if _, err := s.backupVolumes(context.WithoutCancel(ctx), j.svc); err != nil {
+				slog.Warn("volume backup", "service", j.svc.Slug, "err", err)
+				s.volRetryMu.Lock()
+				defer s.volRetryMu.Unlock()
+				if s.volRetry == nil {
+					s.volRetry = map[string]time.Time{}
+				}
+				s.volRetry[j.svc.ID] = time.Now().Add(volumeRetry)
 			}
 		}()
-		return
 	}
-	s.volBackupMu.Unlock()
+}
+
+// volumeBackupWaits: the last try failed less than volumeRetry ago.
+func (s *Server) volumeBackupWaits(serviceID string) bool {
+	s.volRetryMu.Lock()
+	defer s.volRetryMu.Unlock()
+	if time.Now().Before(s.volRetry[serviceID]) {
+		return true
+	}
+	delete(s.volRetry, serviceID)
+	return false
 }
 
 // backupVolumes archives a service's volumes on its node (the container frozen meanwhile) and uploads them.
+// The caller holds startVolumeBackup.
 func (s *Server) backupVolumes(ctx context.Context, svc *store.Service) (*store.VolumeBackup, error) {
 	c := s.storage()
 	if !c.Enabled() {
@@ -114,7 +154,7 @@ func (s *Server) backupVolumes(ctx context.Context, svc *store.Service) (*store.
 	if err != nil {
 		return nil, err
 	}
-	name := time.Now().UTC().Format("20060102-150405") + ".tar.gz"
+	name := backupStamp() + ".tar.gz"
 	file := path.Join("backups", "volumes", svc.ID, name)
 	fail := func(err error) (*store.VolumeBackup, error) {
 		_ = s.store.FinishVolumeBackup(ctx, b.ID, "failed", err.Error(), "", 0)
@@ -184,7 +224,14 @@ func (s *Server) handleCreateVolumeBackup(w http.ResponseWriter, r *http.Request
 		writeError(w, 400, "this service has no volumes")
 		return
 	}
-	b, err := s.backupVolumes(context.WithoutCancel(r.Context()), svc)
+	ctx := context.WithoutCancel(r.Context())
+	release, err := s.startVolumeBackup(ctx, svc)
+	if err != nil {
+		writeError(w, 409, err.Error())
+		return
+	}
+	defer release()
+	b, err := s.backupVolumes(ctx, svc)
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return

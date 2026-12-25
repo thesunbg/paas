@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,7 +13,11 @@ import (
 	"github.com/thesunbg/paas/internal/model"
 	"github.com/thesunbg/paas/internal/proto"
 	"github.com/thesunbg/paas/internal/store"
+	"github.com/thesunbg/paas/internal/util"
 )
+
+// routesEpoch tells the versions of this process from those of another one.
+var routesEpoch = util.RandomToken(8)
 
 // routeTable computes what every hostname should serve.
 func (s *Server) routeTable(ctx context.Context) (*model.RouteTable, error) {
@@ -48,6 +53,14 @@ func (s *Server) routeTable(ctx context.Context) (*model.RouteTable, error) {
 	for i := range nodes {
 		nodeByID[nodes[i].ID] = &nodes[i]
 	}
+	peers := map[string]bool{}
+	for i := range nodes {
+		if addr := s.nodeMeshAddr(&nodes[i], 0); addr != "" && slices.Contains(nodes[i].Roles, "edge") {
+			host, _, _ := net.SplitHostPort(addr)
+			peers[host] = true
+		}
+	}
+	edgePeers.Store(&peers)
 	staticPaths := map[string]string{}
 	staticOrigins := map[string]string{}
 	for _, svc := range services {
@@ -71,7 +84,7 @@ func (s *Server) routeTable(ctx context.Context) (*model.RouteTable, error) {
 	s.routesVersion++
 	version := s.routesVersion
 	s.routesMu.Unlock()
-	t := &model.RouteTable{Version: version, Generated: time.Now(), DBHost: s.cfg.DBHost}
+	t := &model.RouteTable{Version: version, Epoch: routesEpoch, Generated: time.Now(), DBHost: s.cfg.DBHost}
 	t.TCP = s.tcpRoutes(ctx, upstreams)
 	if s.cfg.DashboardDomain != "" {
 		t.Routes = append(t.Routes, model.Route{Host: s.cfg.DashboardDomain, Kind: "dashboard"})
@@ -81,11 +94,16 @@ func (s *Server) routeTable(ctx context.Context) (*model.RouteTable, error) {
 		slog.Warn("studio key", "err", err)
 		studioKey = ""
 	}
+	epochs, err := s.store.ServiceAccessEpochs(ctx, roleStudio)
+	if err != nil {
+		slog.Warn("studio access", "err", err)
+		studioKey = ""
+	}
 	for _, d := range domains {
 		svc := byID[d.ServiceID]
 		// The dashboard and database hosts belong to the platform; a service row
 		// claiming one (created before this was validated) must not shadow them.
-		if svc == nil || strings.EqualFold(d.Hostname, s.cfg.DashboardDomain) || strings.EqualFold(d.Hostname, s.cfg.DBHost) {
+		if svc == nil || !d.Served() || strings.EqualFold(d.Hostname, s.cfg.DashboardDomain) || strings.EqualFold(d.Hostname, s.cfg.DBHost) {
 			continue
 		}
 		r := model.Route{Host: d.Hostname, ServiceID: svc.ID}
@@ -93,7 +111,7 @@ func (s *Server) routeTable(ctx context.Context) (*model.RouteTable, error) {
 			if studioKey == "" {
 				continue // never serve a studio ungated
 			}
-			r.Gate = studioGate(studioKey, svc.ID)
+			r.Gate = studioGate(studioKey, svc.ID, epochs[svc.ID])
 		}
 		switch {
 		case staticPaths[svc.ID] != "":

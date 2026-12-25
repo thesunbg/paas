@@ -147,8 +147,8 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		it := svcItem{Service: sv}
-		if doms, _ := s.store.DomainsForService(r.Context(), sv.ID); len(doms) > 0 {
-			it.URL = s.urlFor(doms[0].Hostname)
+		if urls := s.servedURLs(r.Context(), sv.ID); len(urls) > 0 {
+			it.URL = urls[0]
 		}
 		for _, in := range s.instancesOf(r.Context(), sv.ID) {
 			if in.Status == model.InstRunning {

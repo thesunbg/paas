@@ -91,6 +91,8 @@
         <dt>{t('Allowed from')}</dt><dd class="mono small">{ext.allowed_cidrs.join(', ')}</dd>
       </dl>
       <p class="hint">{t('Open TCP port {port} in the server firewall. Connections from other addresses are closed immediately.', { port: ext.port })}</p>
+    {:else if db.mode === 'shared'}
+      <p class="muted small">{t('Not available on a shared server: its port would lead to every database on it. Upgrade to a dedicated server first.')}</p>
     {:else if editing || (!ext && isAdmin)}
       {#if !editing}
         <p class="muted small">{t('Off. Only services on the platform can connect.')}</p>

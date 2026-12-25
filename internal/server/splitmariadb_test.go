@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -126,10 +127,14 @@ func TestSplitMariaDBMigration(t *testing.T) {
 	bak, _, _ := databases.Backup(got.Engine, true, c)
 	res, _ := databases.Restore(got.Engine, true, c, false)
 	ro, _ := databases.SetReadOnly(got.Engine, true, c, true)
-	for name, cmd := range map[string]databases.Command{"backup": bak, "restore": res, "readonly": ro} {
-		if cmd.Env[0] != "MYSQL_PWD=rootpw" || !strings.HasPrefix(cmd.Cmd[0], "mariadb") {
+	for name, cmd := range map[string]databases.Command{"backup": bak, "readonly": ro} {
+		if cmd.Env[0] != "MYSQL_PWD=rootpw" || !slices.Contains(cmd.Env, "C=mariadb") {
 			t.Errorf("%s: %v %v", name, cmd.Cmd, cmd.Env)
 		}
+	}
+	// A dump is replayed as the database's own user, with the family's client.
+	if !strings.Contains(res.Cmd[2], "mariadb --binary-mode") || !slices.Contains(res.Env, "DST_USER="+c.Username) {
+		t.Errorf("restore: %v %v", res.Cmd, res.Env)
 	}
 
 	// "mysql" is a different engine now: its own server with its own image and root password

@@ -126,7 +126,7 @@ func (s *Server) backupWatchTick(ctx context.Context) {
 	w.mu.Unlock()
 	go func() {
 		defer func() { w.mu.Lock(); w.verifying = false; w.mu.Unlock() }()
-		if _, err := s.verifyBackup(context.WithoutCancel(ctx), due); err != nil {
+		if _, err := s.verifyBackup(context.WithoutCancel(ctx), due); err != nil && !backupRefused(err) {
 			slog.Warn("backup restore check", "db", due.Name, "err", err)
 		}
 	}()
@@ -138,8 +138,16 @@ func (s *Server) verifyBackup(ctx context.Context, db *store.Database) (*store.B
 	if err != nil {
 		return nil, fmt.Errorf("no completed backup to check")
 	}
-	unlock := s.lock("db-" + db.ID)
+	unlock, free := s.tryLock("db-" + db.ID)
+	if !free {
+		return nil, errBackupRunning
+	}
 	defer unlock()
+	release, err := s.startDump(ctx, db, false) // it fills the same disk as a dump
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	ok, note := true, ""
 	n, err := s.runVerify(ctx, db, b)
 	if err != nil {
@@ -217,7 +225,11 @@ func (s *Server) handleVerifyBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	b, err := s.verifyBackup(context.WithoutCancel(r.Context()), db)
 	if b == nil {
-		writeError(w, 400, err.Error())
+		code := 400
+		if backupRefused(err) {
+			code = 409
+		}
+		writeError(w, code, err.Error())
 		return
 	}
 	u := currentUser(r)

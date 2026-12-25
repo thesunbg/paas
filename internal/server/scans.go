@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/thesunbg/paas/internal/model"
 	"github.com/thesunbg/paas/internal/proto"
 	"github.com/thesunbg/paas/internal/scan"
 	"github.com/thesunbg/paas/internal/store"
@@ -29,6 +31,9 @@ func (s *Server) scanDeployment(ctx context.Context, svc *store.Service, d *stor
 		return nil
 	}
 	res, why := s.runScan(ctx, d, nodeID)
+	if nodeID == "" && svc.Type != model.TypeDatabase { // database servers pin their own minor version
+		s.pinScanned(ctx, d, res)
+	}
 	v := scan.Decide(pol, res, why)
 	rec := &store.ImageScan{
 		DeploymentID: d.ID, ServiceID: svc.ID, Image: d.Image, Status: store.ScanUnavailable,
@@ -61,6 +66,61 @@ func (s *Server) scanDeployment(ctx context.Context, svc *store.Service, d *stor
 	}
 	s.hub.Log(d.ID, "==> "+v.Log)
 	return nil
+}
+
+// pinScanned makes a pulled image run by the digest that was scanned: its tag may move
+// before a worker pulls it.
+func (s *Server) pinScanned(ctx context.Context, d *store.Deployment, res *proto.ScanResult) {
+	if res == nil || strings.Contains(d.Image, digestSep) {
+		return
+	}
+	if res.Digest == "" {
+		s.hub.Log(d.ID, "==> the build node's agent does not report image digests yet: deploying the tag")
+		return
+	}
+	repo := d.Image[:strings.LastIndex(d.Image, ":")] // NormalizeRef always leaves a tag
+	ref := repo + digestSep + res.Digest
+	if err := s.store.SetDeploymentImage(ctx, d.ID, ref); err != nil {
+		s.hub.Log(d.ID, "==> could not pin the image: "+err.Error())
+		return
+	}
+	d.Image = ref
+}
+
+// checkReuse holds a rollback to the scan policy: under block, its image needs a completed
+// scan that the policy of today accepts, and is scanned now when it has none. Restarts
+// reuse the image that is already live.
+func (s *Server) checkReuse(ctx context.Context, svc *store.Service, d *store.Deployment) error {
+	if d.Trigger != "rollback" || d.Image == "" {
+		return nil
+	}
+	pol, err := s.store.ProjectScanPolicy(ctx, svc.ProjectID)
+	if err != nil {
+		return fmt.Errorf("vulnerability scan policy: %w", err)
+	}
+	if pol.Mode != scan.ModeBlock {
+		return nil
+	}
+	built := s.platformImage(d.Image)
+	if built || isPinned(d.Image) { // a tag may have moved since its scan
+		x, err := s.store.ScanOfImage(ctx, svc.ID, d.Image)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("vulnerability scan: %w", err)
+		}
+		if err == nil {
+			v := scan.Decide(pol, &proto.ScanResult{Critical: x.Critical, High: x.High, Medium: x.Medium, Low: x.Low, Unknown: x.Unknown}, "")
+			if v.Block {
+				return errors.New(v.Log)
+			}
+			s.hub.Log(d.ID, "==> "+v.Log)
+			return nil
+		}
+	}
+	node := ""
+	if built && d.BuildNodeID != nil {
+		node = *d.BuildNodeID
+	}
+	return s.scanDeployment(ctx, svc, d, node)
 }
 
 func plural(n int, one, many string) string {

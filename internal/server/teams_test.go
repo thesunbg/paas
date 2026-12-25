@@ -103,7 +103,7 @@ func TestAddMemberNoUserObject(t *testing.T) {
 	mkUser(t, s, "other@example.com", "password1", false)
 	ut := mustLogin(t, h, "u@example.com", "password1")
 	team := createTeam(t, h, ut, "mine", 201)
-	w := do(t, h, "POST", "/api/v1/teams/"+team+"/members", ut, map[string]string{"email": "other@example.com", "role": "viewer"})
+	w := do(t, h, "POST", "/api/v1/teams/"+team+"/members", ut, map[string]any{"email": "other@example.com", "role": "viewer", "allow_unverified": true})
 	if w.Code != 201 {
 		t.Fatalf("add existing = %d %s", w.Code, w.Body)
 	}

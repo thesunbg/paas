@@ -142,6 +142,10 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if n.Legacy && s.cfg.NATSLegacy && r.URL.Query().Get("force") != "true" {
+		writeError(w, 409, "this node joined with the shared cluster token, which keeps giving access to the cluster while PAAS_NATS_LEGACY_TOKEN is on: join the other nodes again, turn it off, then remove this node (or delete with force=true)")
+		return
+	}
 	nkey, _ := s.store.NodeNkey(r.Context(), n.ID)
 	if err := s.store.DeleteNode(r.Context(), n.ID); err != nil {
 		writeError(w, 500, err.Error())
@@ -150,6 +154,13 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	if nkey != "" {
 		// Row is gone, so reconnects fail the lookup; the kick cuts the live connections on every control plane.
 		_ = bus.Publish(s.nc, proto.SubjCPKick, kickMsg{Nkey: nkey})
+	}
+	if slices.Contains(n.Roles, "edge") {
+		go func() {
+			if err := s.rotateStudioKey(context.Background()); err != nil {
+				slog.Error("rotate the studio key", "err", err)
+			}
+		}()
 	}
 	writeJSON(w, 200, map[string]string{"status": "deleted"})
 }

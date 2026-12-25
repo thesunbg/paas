@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -175,17 +176,44 @@ func Publish(nc *nats.Conn, subject string, v any) error {
 	return nc.Publish(subject, data)
 }
 
+// ReplyOK reports whether a request may be answered: its reply subject must be an
+// inbox, and on paas.node.<id>.* not the inbox of another node. The sender picks that
+// subject, and an answer is published with the control plane's permissions.
+func ReplyOK(m *nats.Msg) bool {
+	rest, ok := strings.CutPrefix(m.Reply, "_INBOX.")
+	if !ok {
+		return false
+	}
+	// Node inboxes are _INBOX.<node id>.…; the others start with an id without dashes.
+	if id, ok := strings.CutPrefix(m.Subject, "paas.node."); ok {
+		id, _, _ = strings.Cut(id, ".")
+		if owner, _, _ := strings.Cut(rest, "."); strings.Contains(owner, "-") && owner != id {
+			return false
+		}
+	}
+	return true
+}
+
+// recovered keeps a panic in one request from ending the process, like net/http
+// does; the caller of the request sees a timeout.
+func recovered(subject string) {
+	if p := recover(); p != nil {
+		slog.Error("panic in a request handler", "subject", subject, "panic", p, "stack", string(debug.Stack()))
+	}
+}
+
 // Handle subscribes with a JSON request handler executed in its own goroutine per message.
 func Handle[Req any, Rep any](nc *nats.Conn, subject string, fn func(context.Context, *Req) *Rep) (*nats.Subscription, error) {
 	return nc.Subscribe(subject, func(m *nats.Msg) {
 		go func() {
+			defer recovered(subject)
 			var req Req
 			if err := json.Unmarshal(m.Data, &req); err != nil {
 				slog.Warn("bad request payload", "subject", subject, "err", err)
 				return
 			}
 			rep := fn(context.Background(), &req)
-			if m.Reply == "" || rep == nil {
+			if !ReplyOK(m) || rep == nil {
 				return
 			}
 			data, err := json.Marshal(rep)
@@ -202,12 +230,13 @@ func Handle[Req any, Rep any](nc *nats.Conn, subject string, fn func(context.Con
 func HandleQueue[Req any, Rep any](nc *nats.Conn, subject, queue string, fn func(context.Context, *Req) *Rep) (*nats.Subscription, error) {
 	return nc.QueueSubscribe(subject, queue, func(m *nats.Msg) {
 		go func() {
+			defer recovered(subject)
 			var req Req
 			if err := json.Unmarshal(m.Data, &req); err != nil {
 				return
 			}
 			rep := fn(context.Background(), &req)
-			if m.Reply == "" || rep == nil {
+			if !ReplyOK(m) || rep == nil {
 				return
 			}
 			if data, err := json.Marshal(rep); err == nil {

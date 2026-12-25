@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +22,7 @@ const (
 	gateCookie      = "__paas_gate"
 	// GateTicketTTL bounds how long a ticket from the dashboard stays usable.
 	GateTicketTTL  = 2 * time.Minute
-	gateSessionTTL = 8 * time.Hour
+	gateSessionTTL = 2 * time.Hour
 )
 
 func gateSign(key, kind, host string, exp int64) string {
@@ -74,11 +75,32 @@ func gate(w http.ResponseWriter, r *http.Request, g *model.RouteGate, host strin
 		errorPage(w, http.StatusUnauthorized, "Sign in through the dashboard", "Open this page from the dashboard of your project.")
 		return false
 	}
+	if !gateOrigin(r, host) {
+		errorPage(w, http.StatusForbidden, "Request refused", "It was started by another site.")
+		return false
+	}
 	// The upstream trusts this header; never pass on one a client sent, nor the cookie.
 	r.Header.Del(g.Header)
 	r.Header.Set(g.Header, g.Value)
 	stripCookie(r, gateCookie)
 	return true
+}
+
+// gateOrigin refuses requests that another site starts with the visitor's cookie.
+// SameSite does not help: the apps of other tenants are on the same site.
+func gateOrigin(r *http.Request, host string) bool {
+	site := r.Header.Get("Sec-Fetch-Site")
+	foreign := site == "cross-site" || site == "same-site"
+	safe := (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.Header.Get("Upgrade") == ""
+	if safe {
+		// Following a link is fine.
+		return !foreign || (r.Header.Get("Sec-Fetch-Mode") == "navigate" && r.Header.Get("Sec-Fetch-Dest") == "document")
+	}
+	if o := r.Header.Get("Origin"); o != "" {
+		u, err := url.Parse(o)
+		return err == nil && hostOnly(u.Host) == hostOnly(host)
+	}
+	return !foreign
 }
 
 func stripCookie(r *http.Request, name string) {

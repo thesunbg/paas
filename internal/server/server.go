@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,8 +70,10 @@ type Server struct {
 	evictMu   sync.Mutex
 	evictedOn map[string]time.Time // node id -> last eviction, per service key "svc/node"
 
-	wake *wakeGroup
-	http *http.Server
+	terms termCount
+	beats beatQueue
+	wake  *wakeGroup
+	http  *http.Server
 
 	clusterBase [2]int
 
@@ -81,9 +84,14 @@ type Server struct {
 	// masterKey seals backups of the platform's own state (state_backup.go).
 	masterKey     []byte
 	bwatch        backupWatch
-	volBackupMu   sync.Mutex
+	dumps         slots
+	volBackups    slots
+	volRetryMu    sync.Mutex
+	volRetry      map[string]time.Time   // service id -> when its volume backup may be tried again
 	netLast       map[string]netCounters // last network counters per instance / node (metricsLoop only)
 	stateBackupMu sync.Mutex
+
+	lookupTXT func(ctx context.Context, name string) ([]string, error) // nil: the system resolver (tests set it)
 
 	traffic *traffic
 	scaleMu sync.Mutex
@@ -227,6 +235,7 @@ func (s *Server) Run(ctx context.Context) error {
 	if err := s.hub.Start(); err != nil {
 		return err
 	}
+	s.announceSetup(ctx)
 	go s.reportControlPlaneLoop(ctx)
 	s.loadStorageSettings(ctx)
 	go s.resumeSSHInstalls(ctx)
@@ -247,7 +256,7 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}()
 
-	s.http = &http.Server{Addr: s.cfg.HTTPAddr, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}
+	s.http = &http.Server{Addr: s.cfg.HTTPAddr, Handler: s.secureTransport(s.routes()), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}
 	errc := make(chan error, 1)
 	go func() { errc <- s.http.ListenAndServe() }()
 	slog.Info("control plane listening", "http", s.cfg.HTTPAddr, "nats", s.cfg.NATSAddr, "base_domain", s.cfg.BaseDomain, "version", s.version())
@@ -496,6 +505,7 @@ func (s *Server) leaderLoop(ctx context.Context) {
 		s.haBecameLeader()
 		lctx, cancel := context.WithCancel(ctx)
 		lctx = store.WithEpoch(lctx, epoch)
+		s.rememberHosts(lctx)
 		_ = s.store.FailInterruptedJobs(lctx)
 		_ = s.store.FailStuckDeployments(lctx)
 		go s.deployWorker(lctx)
@@ -526,6 +536,81 @@ func (s *Server) leaderLoop(ctx context.Context) {
 		cancel()
 		_ = conn.Close(context.Background())
 	}
+}
+
+// platformHosts are the hostnames of this instance: the configured ones, and those
+// it used before (browsers and command lines may still send credentials there).
+type platformHosts struct {
+	Base      string   `json:"base"`
+	Dashboard string   `json:"dashboard"`
+	DB        string   `json:"db"`
+	Former    []string `json:"former"`
+}
+
+const settingPlatformHosts = "platform_hosts"
+
+func (s *Server) savedHosts(ctx context.Context) (platformHosts, error) {
+	var h platformHosts
+	raw, err := s.store.GetSetting(ctx, settingPlatformHosts)
+	if errors.Is(err, store.ErrNotFound) {
+		return h, nil
+	}
+	if err != nil {
+		return h, err
+	}
+	return h, json.Unmarshal([]byte(raw), &h)
+}
+
+// rememberHosts records the configured hostnames, keeps replaced ones reserved and
+// signs everyone out when the dashboard moved: its cookies must not outlive the old name.
+func (s *Server) rememberHosts(ctx context.Context) {
+	old, err := s.savedHosts(ctx)
+	if err != nil {
+		slog.Error("platform hosts", "err", err)
+		return
+	}
+	now := platformHosts{Base: s.cfg.BaseDomain, Dashboard: s.cfg.DashboardDomain, DB: s.cfg.DBHost, Former: old.Former}
+	former := []string{old.Base, old.Dashboard, old.DB}
+	if old.Base == "" {
+		// First start with this version: names generated under an earlier base domain tell what it was.
+		doms, _ := s.store.AllDomains(ctx)
+		for _, d := range doms {
+			if _, base, ok := strings.Cut(d.Hostname, "."); ok && d.IsGenerated {
+				former = append(former, base)
+			}
+		}
+	}
+	for _, h := range former {
+		if h != "" && h != now.Base && h != now.Dashboard && h != now.DB && !slices.Contains(now.Former, h) {
+			now.Former = append(now.Former, h)
+		}
+	}
+	if old.Dashboard != "" && old.Dashboard != now.Dashboard {
+		if err := s.store.DeleteAllSessions(ctx); err != nil {
+			slog.Error("sign out after the dashboard moved", "err", err)
+			return // tried again by the next leader
+		}
+		slog.Info("dashboard moved: everyone has to sign in again", "from", old.Dashboard, "to", now.Dashboard)
+	}
+	raw, _ := json.Marshal(now)
+	if err := s.store.SetSetting(ctx, settingPlatformHosts, string(raw)); err != nil {
+		slog.Error("platform hosts", "err", err)
+	}
+}
+
+// formerHost reports whether host is, or is below, a hostname this instance used before.
+func (s *Server) formerHost(ctx context.Context, host string) (bool, error) {
+	h, err := s.savedHosts(ctx)
+	if err != nil {
+		return false, err
+	}
+	// Until the new leader has recorded a change, the saved names are the former ones.
+	for _, f := range append(h.Former, h.Base, h.Dashboard, h.DB) {
+		if f != "" && (host == f || strings.HasSuffix(host, "."+f)) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // syncBaseDomain moves generated domains to the current base domain after it

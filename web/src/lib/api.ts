@@ -17,6 +17,7 @@ export interface User {
   is_admin: boolean;
   totp_enabled?: boolean;
   github_login?: string;
+  email_verified?: boolean;
   created_at: string;
 }
 
@@ -242,6 +243,11 @@ export interface Domain {
   service_id: string;
   hostname: string;
   is_generated: boolean;
+  // Served only when verified (DNS record) and published.
+  verified: boolean;
+  published: boolean;
+  txt_name?: string;
+  txt_value?: string;
   created_at: string;
 }
 
@@ -925,6 +931,7 @@ export interface TemplateService {
   size?: string;
   health_path?: string;
   inputs?: EnvInput[];
+  setup_first?: boolean;
 }
 
 export interface Template {
@@ -1488,7 +1495,7 @@ export interface OIDCIdentity {
 export const api = {
   users: () => get<UserSummary[]>('/users'),
   createUser: (u: { email: string; name?: string; password?: string; is_admin?: boolean }) => post<{ user: User; password?: string }>('/users', u),
-  updateUser: (id: string, u: { name?: string; is_admin?: boolean; password?: string; reset_password?: boolean; disable_2fa?: boolean }) =>
+  updateUser: (id: string, u: { name?: string; is_admin?: boolean; password?: string; reset_password?: boolean; disable_2fa?: boolean; verify_email?: boolean }) =>
     patch<{ user: User; password?: string }>(`/users/${e(id)}`, u),
   deleteUser: (id: string) => del(`/users/${e(id)}`),
   unlinkMyGitHub: () => del('/me/github'),
@@ -1496,6 +1503,9 @@ export const api = {
   /** Completes a GitHub or SSO sign-in that needs the two-factor code. */
   login2FA: (pending: string, code: string) => post<AuthResponse>('/auth/2fa', { pending, code }),
   myOIDC: () => get<OIDCIdentity[]>('/me/oidc'),
+  /** The provider's page where the signed-in user confirms the link. */
+  linkMyOIDC: (slug: string) => post<{ url: string }>(`/me/oidc/${e(slug)}/link`),
+  linkMyGitHub: () => post<{ url: string }>('/me/github/link'),
   unlinkMyOIDC: (slug: string) => del(`/me/oidc/${e(slug)}`),
   oidcProviders: () => get<{ providers: OIDCProvider[]; redirect_uri: string }>('/admin/oidc'),
   createOIDCProvider: (p: OIDCProviderInput) => post<{ provider: OIDCProvider }>('/admin/oidc', p),
@@ -1521,7 +1531,8 @@ export const api = {
 
   // Auth
   setup: () => get<SetupStatus>('/setup'),
-  register: (email: string, password: string, name: string) => post<AuthResponse>('/auth/register', { email, password, name }),
+  register: (email: string, password: string, name: string, setup_token?: string) =>
+    post<AuthResponse>('/auth/register', { email, password, name, setup_token }),
   login: (email: string, password: string, code?: string) => post<AuthResponse>('/auth/login', code ? { email, password, code } : { email, password }),
   twoFactorSetup: () => post<TwoFactorSetup>('/me/2fa/setup'),
   twoFactorEnable: (code: string) => post<{ status: string }>('/me/2fa/enable', { code }),
@@ -1538,7 +1549,8 @@ export const api = {
   teams: () => get<Team[]>('/teams'),
   createTeam: (name: string) => post<Team>('/teams', { name }),
   members: (team: string) => get<Member[] | null>(`/teams/${e(team)}/members`),
-  addMember: (team: string, email: string, role: Role) => post<AddMemberResponse>(`/teams/${e(team)}/members`, { email, role }),
+  addMember: (team: string, email: string, role: Role, allowUnverified = false) =>
+    post<AddMemberResponse>(`/teams/${e(team)}/members`, { email, role, allow_unverified: allowUnverified }),
   removeMember: (team: string, user: string) => del(`/teams/${e(team)}/members/${e(user)}`),
   teamQuota: (team: string) => get<TeamQuotaStatus>(`/teams/${e(team)}/quota`),
   /** Replaces the team's override (administrators); keys left out use the default. */
@@ -1591,6 +1603,9 @@ export const api = {
   domains: (id: string) => get<Domain[] | null>(`/services/${e(id)}/domains`),
   addDomain: (id: string, hostname: string) => post<Domain>(`/services/${e(id)}/domains`, { hostname }),
   deleteDomain: (id: string, domain: string) => del(`/services/${e(id)}/domains/${e(domain)}`),
+  verifyDomain: (id: string, domain: string) => post<Domain>(`/services/${e(id)}/domains/${e(domain)}/verify`),
+  publishService: (id: string) => post<Domain[]>(`/services/${e(id)}/publish`),
+  rotateWebhookSecret: (id: string) => post<{ secret: string }>(`/services/${e(id)}/webhook/rotate`),
   logs: (id: string, tail = 300) => get<InstanceLogs[]>(`/services/${e(id)}/logs?tail=${tail}`),
   exec: (id: string, command: string) => post<ExecResult>(`/services/${e(id)}/exec`, { command }),
   serviceLogStreamURL: (id: string) => `${BASE}/services/${e(id)}/logs/stream`,
@@ -1670,6 +1685,7 @@ export const api = {
   createDBUser: (id: string, name: string, role: 'readonly' | 'readwrite') => post<DBUserInfo>(`/databases/${e(id)}/users`, { name, role }),
   deleteDBUser: (id: string, user: string) => del(`/databases/${e(id)}/users/${e(user)}`),
   rotateDBUser: (id: string, user: string) => post<{ username: string; password: string }>(`/databases/${e(id)}/users/${e(user)}/password`),
+  rotateDatabasePassword: (id: string) => post<{ username: string; password: string; url: string; restarting: boolean }>(`/databases/${e(id)}/password`),
   pitr: (id: string) => get<PITRInfo>(`/databases/${e(id)}/pitr`),
   setPITR: (id: string, enabled: boolean, retention_days: number) => post<{ enabled: boolean }>(`/databases/${e(id)}/pitr`, { enabled, retention_days }),
   pitrRestore: (id: string, target_time?: string, name?: string) => post<Database>(`/databases/${e(id)}/pitr/restore`, { target_time, name }),

@@ -187,7 +187,7 @@ table inet paas {
     iifname "pn*" ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } ip daddr != @cluster drop
     oifname "pn*" ip saddr & 0.0.255.192 == 0.0.255.192 ip saddr @cluster accept
     oifname . ip saddr & 0.0.255.192 @same ip saddr @cluster accept
-    oifname "pn*" ip saddr @cluster drop
+    oifname "pn*" drop
     iifname . ip daddr & 0.0.255.192 @same oifname "paaswg0" accept
     iifname "pn*" oifname "paaswg0" drop
   }

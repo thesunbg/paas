@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -151,5 +152,50 @@ func TestManifest(t *testing.T) {
 	m := Manifest("paas-x", "https://paas.example.com")
 	if m["request_oauth_on_install"] != true || m["hook_attributes"].(map[string]any)["url"] != "https://paas.example.com/api/v1/webhooks/github-app" {
 		t.Fatalf("manifest %v", m)
+	}
+}
+
+// Only who controls an installation may connect it: its team gets every repository it covers.
+func TestUserAdministers(t *testing.T) {
+	app, _ := testApp(t)
+	total, userRepos, userID := 0, "", 1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/app/installations/7/access_tokens":
+			w.Write([]byte(`{"token":"ghs_i","expires_at":"2099-01-01T00:00:00Z"}`))
+		case r.URL.Path == "/user":
+			fmt.Fprintf(w, `{"id":%d}`, userID)
+		case r.URL.Path == "/installation/repositories" && r.Header.Get("Authorization") == "token ghs_i":
+			fmt.Fprintf(w, `{"total_count":%d}`, total)
+		case r.URL.Path == "/user/installations/7/repositories" && r.Header.Get("Authorization") == "token ghu_x":
+			fmt.Fprintf(w, `{"repositories":[%s]}`, userRepos)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	API = srv.URL
+	c, _ := NewClient(app)
+	const admin, reader = `{"permissions":{"admin":true}}`, `{"permissions":{"pull":true}}`
+	for _, tc := range []struct {
+		name, typ, repos string
+		user, total      int
+		ok               bool
+	}{
+		{"own account", "User", "", 5, 3, true},
+		{"collaborator with read access", "User", reader, 1, 1, false},
+		{"admin of the only repository", "User", admin, 1, 1, true},
+		{"admin of one of three", "Organization", admin, 1, 3, false},
+		{"organization owner", "Organization", admin + "," + admin, 1, 2, true},
+		{"admin of one, reader of the other", "Organization", admin + "," + reader, 1, 2, false},
+		{"no repositories", "Organization", "", 1, 0, false},
+		{"organization with the user's number", "Organization", "", 5, 1, false},
+	} {
+		total, userRepos, userID = tc.total, tc.repos, tc.user
+		inst := &Installation{ID: 7}
+		inst.Account.ID, inst.Account.Type = 5, tc.typ
+		if err := c.UserAdministers(t.Context(), "ghu_x", inst); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", tc.name, err)
+		}
 	}
 }

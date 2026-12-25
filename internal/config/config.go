@@ -20,6 +20,8 @@ type Server struct {
 	BaseDomain      string   // PAAS_BASE_DOMAIN, generated app domains are <svc>-<project>.<base>
 	DashboardDomain string   // PAAS_DASHBOARD_DOMAIN, served by the proxy to the API
 	PublicURL       string   // PAAS_PUBLIC_URL, used in webhook URLs and links
+	AllowPlainHTTP  bool     // PAAS_ALLOW_PLAIN_HTTP, serve the dashboard over plain HTTP although PublicURL is https
+	SetupToken      string   // PAAS_SETUP_TOKEN, asked for the first account (default: generated, in <data dir>/setup-token)
 	ClusterToken    string   // PAAS_CLUSTER_TOKEN (optional; generated and stored otherwise)
 	AllowLocalGit   bool     // PAAS_ALLOW_LOCAL_GIT, allow file:// repos (dev / testing)
 	ImageRetention  int      // PAAS_IMAGE_RETENTION, deployments kept per service for rollback
@@ -74,6 +76,7 @@ type Agent struct {
 	SubnetPrefix   string   // PAAS_SUBNET_PREFIX, first octet pair base (default 10.200)
 	EvictPSI       float64  // PAAS_EVICT_PSI, memory PSI some avg10 threshold for eviction
 	EvictMinFreeMB int      // PAAS_EVICT_MIN_FREE_MB
+	EphemeralMB    int      // PAAS_CONTAINER_DISK_MB, most a container may write outside its volumes (0: no limit)
 	WGPort         int      // PAAS_WG_PORT, UDP port of the WireGuard mesh
 	Mesh           bool     // PAAS_MESH, connect to other nodes over WireGuard
 }
@@ -138,6 +141,8 @@ func LoadServer() Server {
 		MasterKey:       env("PAAS_MASTER_KEY", ""),
 		BaseDomain:      base,
 		DashboardDomain: env("PAAS_DASHBOARD_DOMAIN", "paas."+base),
+		AllowPlainHTTP:  envBool("PAAS_ALLOW_PLAIN_HTTP", false),
+		SetupToken:      env("PAAS_SETUP_TOKEN", ""),
 		PublicURL:       strings.TrimRight(env("PAAS_PUBLIC_URL", "http://paas."+base), "/"),
 		ClusterToken:    env("PAAS_CLUSTER_TOKEN", ""),
 		MetricsToken:    env("PAAS_METRICS_TOKEN", ""),
@@ -193,6 +198,7 @@ func LoadAgent() Agent {
 		Mesh:           envBool("PAAS_MESH", true),
 		EvictPSI:       envFloat("PAAS_EVICT_PSI", 40),
 		EvictMinFreeMB: envInt("PAAS_EVICT_MIN_FREE_MB", 256),
+		EphemeralMB:    envInt("PAAS_CONTAINER_DISK_MB", 20480),
 	}
 }
 

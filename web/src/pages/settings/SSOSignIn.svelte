@@ -32,6 +32,14 @@
 
   const identity = (slug: string) => linked.find((l) => l.provider_slug === slug);
 
+  async function link(slug: string) {
+    try {
+      location.href = (await api.linkMyOIDC(slug)).url;
+    } catch (e) {
+      toast.error(errorMessage(e));
+    }
+  }
+
   async function unlink(p: { slug: string; name: string }) {
     if (!(await confirmDialog({
           title: t('Disconnect {name}', { name: p.name }),
@@ -63,7 +71,7 @@
           {#if id}
             <button class="sm danger" onclick={() => unlink(p)}>{t('Disconnect')}</button>
           {:else}
-            <a class="btn sm" href={`/api/v1/me/oidc/${encodeURIComponent(p.slug)}/link`}>{t('Link')}</a>
+            <button class="sm" onclick={() => link(p.slug)}>{t('Link')}</button>
           {/if}
         </div>
       {/each}
