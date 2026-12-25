@@ -201,6 +201,7 @@ func (s *Server) routes() http.Handler {
 	h("POST /api/v1/databases/{id}/ha/failover", s.handleForceFailover)
 	h("POST /api/v1/databases/{id}/pitr", s.handleSetPITR)
 	h("POST /api/v1/databases/{id}/pitr/restore", s.handlePITRRestore)
+	h("POST /api/v1/databases/{id}/password", s.handleRotateDatabasePassword)
 	h("GET /api/v1/databases/{id}/users", s.handleListDBUsers)
 	h("POST /api/v1/databases/{id}/users", s.handleCreateDBUser)
 	h("DELETE /api/v1/databases/{id}/users/{user}", s.handleDeleteDBUser)

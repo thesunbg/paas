@@ -91,7 +91,7 @@ Create body:
 | POST | `/services/{id}/restart` | rolls the current artifact again |
 | POST | `/services/{id}/stop`, `/start` | |
 | POST | `/services/{id}/scale` | `{replicas}` |
-| GET/POST | `/services/{id}/volume-backups` | off-site archives of the service's volumes (`volume_backup_hours` in the spec: 0 = daily, negative = off); POST backs up now |
+| GET/POST | `/services/{id}/volume-backups` | off-site archives of the service's volumes (`volume_backup_hours` in the spec: 0 = daily, negative = off); POST backs up now (409 while one of the service or the team runs) |
 | POST | `/services/{id}/recover` | `{backup_id?, allow_empty, node?}` admin, only while the service's node is unreachable (offline, or no heartbeat for a minute; a cordoned node that still reports is not): restores it on another node (`node`: id or name, default the online worker with the most free memory) from a volume backup (default the newest off-site one), or with empty volumes. 202 `{node, backup, move, rpo_at}`: `rpo_at` is the backup's time, writes after it are lost. Runs in the background as a `restore` in `GET /services/{id}/move` |
 | GET | `/services/{id}/move` | viewer. `{active, history: [move], movable, reason, node: {id, name, online}, targets: [{id, name, memory_available_mb}]}` (`targets` only for team admins). A move is `{id, kind: move|restore, from_node, to_node, phase: pending|stopping|copying|verifying|switching|starting|done|failed|aborted, prev_status, abort_requested, backup_id, rpo_at, bytes, files, digest, retain_days, error, requested_by, created_at, updated_at, finished_at}` |
 | POST | `/services/{id}/move` | `{node?, retain_days?, confirm_downtime: true}` admin: moves a service with volumes to another online worker (default: most free memory). The service stops, its volumes stream from node to node over the WireGuard mesh (one-time token, mesh addresses only), are checked (bytes, entries, SHA-256 of the tree), it starts on the new node and routes follow; downtime ≈ copy + check + start. Any failure before the switch (or no start on the new node within 5 min) leaves it running on the old node. The old copy is removed `retain_days` (default 7, max 90) after success. 202 move; 409 when one is running, the node is offline (use `recover`), or for databases, platform and preview services |
@@ -152,8 +152,9 @@ MySQL 8.4 authenticates with `caching_sha2_password` (`mysql_native_password` is
 | DELETE | `/databases/{id}` | |
 | POST | `/databases/{id}/links` | `{service_id, env_name?, restart?}` |
 | DELETE | `/databases/{id}/links/{serviceId}` | |
-| GET/POST | `/databases/{id}/backups` | POST runs a backup now |
-| POST | `/databases/{id}/backups/{backupId}/restore` | |
+| POST | `/databases/{id}/password` | team `admin`: new main password `{username, password, url, restarting}`. The old one and the sessions opened with it end at once; linked services, the pooler, the standby, the DB studio and env vars that hold the old password follow. Redis and MongoDB servers restart (`restarting: true`, status `upgrading`). 409 while a backup, restore or another operation runs. Rotate it when someone who knew it leaves the team |
+| GET/POST | `/databases/{id}/backups` | POST runs a backup now. 409 while a backup or restore of the database runs, or when too many backups run at once (4 on the platform, 2 per team). A dump gives up after waiting 60 s for a locked table |
+| POST | `/databases/{id}/backups/{backupId}/restore` | 409 while a backup or restore runs, and while the database is read-only over its quota |
 | POST | `/databases/{id}/backups/verify` | restores the newest backup into a scratch database, checks it, drops it (also runs weekly by itself) |
 | POST | `/databases/{id}/recover` | `{allow_empty}` admin, only while the server's node is offline: a new server on another node from the newest off-site dump. Shared servers: platform admin, recreates the server and restores every database on it. 202 |
 | POST | `/databases/{id}/upgrade` | `{size?}` shared → dedicated |
@@ -233,10 +234,10 @@ Pull / merge requests from forks never get previews. Bitbucket pushes carry no f
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/api/v1/databases/{id}/public` | `{enabled, allowed_cidrs}`: external access on `db.<base domain>:<port>` (ports `PAAS_DB_PORT_MIN`–`MAX`, default 20000–20999). PostgreSQL TLS via SSLRequest (`sslmode=require`), Redis `rediss://`, MongoDB `tls=true` when HTTPS is on |
+| POST | `/api/v1/databases/{id}/public` | `{enabled, allowed_cidrs}`: external access on `db.<base domain>:<port>` (ports `PAAS_DB_PORT_MIN`–`MAX`, default 20000–20999). Dedicated databases only: a shared server's port would lead to every database on it. A released port is kept from other teams for 30 days as long as another one is free. PostgreSQL TLS via SSLRequest (`sslmode=require`), Redis `rediss://`, MongoDB `tls=true` when HTTPS is on |
 | POST | `/api/v1/projects/{id}/databases` | `version` picks the engine version, matched exactly against `/api/v1/sizes` → `engines.<engine>.versions` (unknown → 400). A version past its end of life → 409; one within 180 days of it is created and the 201 body carries `warning`. Shared databases of one version share a server |
 | GET | `/api/v1/databases/{id}/metrics?hours=24` | size and connections per minute (7 days), quota, read-only flag |
-| PUT | `/api/v1/databases/{id}/quota` | administrators: `{quota_mb}` (0 = default: shared 1 GB, dedicated by size). Over quota PostgreSQL is read-only, MySQL and MariaDB lose write privileges |
+| PUT | `/api/v1/databases/{id}/quota` | administrators: `{quota_mb}` (0 = default: shared 1 GB, dedicated by size). Over quota a database is read-only until it is under 90% of it: rows can be read and deleted, tables dropped and truncated, nothing added, by any of its users. PostgreSQL gives the space of deleted rows back with `VACUUM FULL`. On a dedicated server, where the main account administers the server, this is a setting it can override |
 | POST | `/api/v1/databases/{id}/pooler` | `{enabled}` PgBouncer (transaction mode); linked services get `<ENV>_POOLED` |
 | PUT | `/api/v1/databases/{id}/size` | `{size}` resize a dedicated server in place |
 | GET/POST | `/api/v1/databases/{id}/users` | extra users `{name, role: readonly\|readwrite}` (PostgreSQL, MySQL, MariaDB) |

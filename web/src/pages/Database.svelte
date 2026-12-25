@@ -184,6 +184,20 @@
     }
   }
 
+  async function rotatePassword() {
+    if (!db) return;
+    const restarts = db.engine === 'redis' || db.engine === 'mongo';
+    const ok = await confirmDialog({
+      title: t('New password'),
+      message:
+        t('Generate a new main password for {name}? The old one stops working immediately and open connections are closed. Linked services restart with the new one; clients outside the platform need it by hand.', { name: db.name }) +
+        (restarts ? ' ' + t('The database server restarts too.') : ''),
+      confirmLabel: t('Rotate'),
+      danger: true,
+    });
+    if (ok) await act('password', () => api.rotateDatabasePassword(id), t('Password rotated'));
+  }
+
   async function restore(b: Backup) {
     const ok = await confirmDialog({
       title: t('Restore backup'),
@@ -333,7 +347,7 @@
             <dt>{t('Port')}</dt><dd><code>{c.port}</code></dd>
             {#if c.database}<dt>{t('Database')}</dt><dd><code>{c.database}</code></dd>{/if}
             {#if c.username}<dt>{t('Username')}</dt><dd class="row nowrap"><code>{c.username}</code><CopyButton text={c.username} /></dd>{/if}
-            <dt>{t('Password')}</dt><dd><Secret value={c.password} /></dd>
+            <dt>{t('Password')}</dt><dd class="row nowrap"><Secret value={c.password} />{#if isAdmin}<button class="sm" onclick={rotatePassword} disabled={!!busy || db.status !== 'ready'} title={t('For example when someone who knew it left the team')}>{t('New password')}</button>{/if}</dd>
             <dt>URL</dt><dd><Secret value={c.url} /></dd>
           </dl>
           <p class="hint card-body" style="padding-top:0">{t('Reachable from services in this project over the private network. Linked services receive the URL as an env variable.')}</p>

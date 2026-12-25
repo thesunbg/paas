@@ -164,7 +164,7 @@ func TestMySQLFamily(t *testing.T) {
 			stats, _ := Stats(tc.engine, true, c)
 			restore, _ := Restore(tc.engine, false, c, false) // dedicated: the server is the tenant's
 			ver := VersionCommand(tc.engine, true, c)
-			for name, cmd := range map[string]Command{"create": create, "drop": drop, "ro": ro, "rw": rw, "user": user, "dropuser": dropU, "pw": pw, "stats": stats, "restore": restore, "version": ver} {
+			for name, cmd := range map[string]Command{"create": create, "drop": drop, "user": user, "dropuser": dropU, "pw": pw, "stats": stats, "restore": restore, "version": ver} {
 				if len(cmd.Cmd) < 2 || cmd.Cmd[0] != tc.client || cmd.Cmd[1] != "-uroot" || cmd.Env[0] != "MYSQL_PWD=r" {
 					t.Errorf("%s: %v %v", name, cmd.Cmd, cmd.Env)
 				}
@@ -172,14 +172,20 @@ func TestMySQLFamily(t *testing.T) {
 			if !strings.Contains(ver.Cmd[len(ver.Cmd)-1], "SELECT VERSION()") {
 				t.Errorf("version query %v", ver.Cmd)
 			}
-			if !strings.Contains(ro.Stdin, "REVOKE INSERT, UPDATE") || !strings.Contains(rw.Stdin, "GRANT ALL PRIVILEGES") {
-				t.Errorf("read-only SQL: %q / %q", ro.Stdin, rw.Stdin)
+			main, _ := SetMainPassword(tc.engine, true, c, "new")
+			bak, ext, _ := Backup(tc.engine, true, c)
+			for name, cmd := range map[string]Command{"ro": ro, "rw": rw, "main password": main} {
+				if cmd.Env[0] != "MYSQL_PWD=r" || cmd.Env[1] != "C="+tc.client && cmd.Env[2] != "C="+tc.client {
+					t.Errorf("%s: %v %v", name, cmd.Cmd, cmd.Env)
+				}
+			}
+			if !strings.Contains(strings.Join(ro.Env, " "), "SELECT CONCAT('REVOKE '") || !strings.Contains(strings.Join(rw.Env, " "), "GRANT ALL PRIVILEGES") {
+				t.Errorf("read-only SQL: %q / %q", ro.Env, rw.Env)
 			}
 			if !strings.Contains(create.Stdin, "CREATE USER IF NOT EXISTS 'u'@'%' IDENTIFIED BY 'p' WITH MAX_USER_CONNECTIONS 10") {
 				t.Errorf("create SQL: %q", create.Stdin)
 			}
-			bak, ext, _ := Backup(tc.engine, true, c)
-			if bak.Cmd[0] != tc.dump || ext != "sql" {
+			if bak.Cmd[0] != tc.dump && !slices.Contains(bak.Env, "D="+tc.dump) || ext != "sql" {
 				t.Errorf("backup %v %s", bak.Cmd, ext)
 			}
 			if got := URL(tc.engine, Credentials{Host: "h", Port: 3306, Username: "u", Password: "p", DBName: "app"}); got != "mysql://u:p@h:3306/app" {
@@ -326,10 +332,14 @@ func TestSuperuserSearchPath(t *testing.T) {
 	add("dropuser", cmd, err)
 	cmd, err = SetPassword(Postgres, true, c, "x", "y")
 	add("password", cmd, err)
+	cmd, err = SetReadOnly(Postgres, true, c, false)
+	add("readwrite", cmd, err)
+	cmd, err = SetMainPassword(Postgres, true, c, "y")
+	add("main password", cmd, err)
 	cmds["extensions"], _ = Extensions(Postgres, true, c, false)
 	cmds["available"], _ = Extensions(Postgres, true, c, true)
 	for name, cmd := range cmds {
-		if !slices.Contains(cmd.Env, pgAdminEnv) {
+		if len(cmd.Env) == 0 || cmd.Env[0] != pgAdminEnv && cmd.Env[0] != pgAdminInDB {
 			t.Errorf("%s does not pin the search_path: %v", name, cmd.Env)
 		}
 	}

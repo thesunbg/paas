@@ -32,6 +32,11 @@ func docker(t *testing.T, args ...string) string {
 
 func startServer(t *testing.T, engine, version string, c Credentials) *dockerServer {
 	t.Helper()
+	return startServerMode(t, engine, version, true, c)
+}
+
+func startServerMode(t *testing.T, engine, version string, shared bool, c Credentials) *dockerServer {
+	t.Helper()
 	if os.Getenv("PAAS_TEST_DOCKER") == "" {
 		t.Skip("PAAS_TEST_DOCKER is not set")
 	}
@@ -39,7 +44,7 @@ func startServer(t *testing.T, engine, version string, c Credentials) *dockerSer
 		t.Skip("not in PAAS_TEST_IMAGES")
 	}
 	p, _ := PresetByName("medium")
-	spec, err := ServerSpec(engine, version, p, true, c)
+	spec, err := ServerSpec(engine, version, p, shared, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,12 +55,14 @@ func startServer(t *testing.T, engine, version string, c Credentials) *dockerSer
 	s := &dockerServer{t: t, id: docker(t, append(append(args, spec.Image), spec.Command...)...)}
 	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-fv", s.id).Run() })
 	s.ip = docker(t, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", s.id)
-	probe := []string{"psql", "-h", "127.0.0.1", "-U", "postgres", "-c", "SELECT 1"}
+	probe := []string{"psql", "-h", "127.0.0.1", "-U", spec.Env["POSTGRES_USER"], "-d", "postgres", "-c", "SELECT 1"}
 	if f, ok := myFamilies[engine]; ok { // over TCP: the image's init server has no network
 		probe = f.cmd("-h127.0.0.1", "-uroot", "-e", "SELECT 1")
+	} else if engine == Mongo {
+		probe = mongosh(c.Username, c.Password, "db.runCommand({connectionStatus: 1})").Cmd
 	}
 	for i := 0; ; i++ {
-		if _, err := s.run(Command{Cmd: probe, Env: []string{"MYSQL_PWD=" + c.RootPass}}, ""); err == nil {
+		if _, err := s.run(Command{Cmd: probe, Env: []string{"MYSQL_PWD=" + firstNonEmpty(c.RootPass, c.Password)}}, ""); err == nil {
 			return s
 		} else if i > 90 {
 			t.Fatalf("server does not start: %v", err)

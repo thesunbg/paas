@@ -95,13 +95,14 @@ type myFamily struct {
 	image, client, dump, server, envPrefix string
 	serverArgs                             []string // flags only this server understands
 	dumpSkipsCertCheck                     bool     // its dump client needs --skip-ssl-verify-server-cert for MySQL sources
+	dumpInitCommand                        bool     // its dump client knows --init-command
 }
 
 var myFamilies = map[string]myFamily{
 	MariaDB: {image: "docker.io/library/mariadb:", client: "mariadb", dump: "mariadb-dump", server: "mariadbd", envPrefix: "MARIADB",
 		serverArgs: []string{"--performance-schema=OFF"}, dumpSkipsCertCheck: true},
 	// performance_schema stays at the MySQL default: the flag is MariaDB tuning, unverified on 8.4.
-	MySQL: {image: "docker.io/library/mysql:", client: "mysql", dump: "mysqldump", server: "mysqld", envPrefix: "MYSQL"},
+	MySQL: {image: "docker.io/library/mysql:", client: "mysql", dump: "mysqldump", server: "mysqld", envPrefix: "MYSQL", dumpInitCommand: true},
 }
 
 // cmd is a client invocation: the client binary plus args.
@@ -246,6 +247,7 @@ type Credentials struct {
 	Username string
 	Password string
 	RootPass string // shared servers: superuser password
+	ReadOnly bool   // over its quota: a new account gets no right to add data (see readonly.go)
 }
 
 // ServerSpec builds the service spec of a database server container.
@@ -397,6 +399,10 @@ func DropLogical(engine string, c Credentials) (Command, error) {
 	return Command{}, fmt.Errorf("%s does not support shared servers", engine)
 }
 
+// dumpLockWait is how long a dump waits for a lock on a table before it fails: a
+// session of the database can hold one for as long as it likes.
+const dumpLockWait = 60 // seconds
+
 // Backup returns a command whose stdout is a full dump of one database.
 func Backup(engine string, shared bool, c Credentials) (Command, string, error) {
 	switch engine {
@@ -405,10 +411,22 @@ func Backup(engine string, shared bool, c Credentials) (Command, string, error) 
 		if shared {
 			user = "postgres"
 		}
-		return Command{Cmd: []string{"pg_dump", "-U", user, "-Fc", "-d", c.DBName}}, "dump", nil
+		return Command{Cmd: []string{"pg_dump", "-U", user, "-Fc", fmt.Sprintf("--lock-wait-timeout=%ds", dumpLockWait), "-d", c.DBName}}, "dump", nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
-		return Command{Cmd: []string{f.dump, "-uroot", "--single-transaction", "--routines", "--databases", c.DBName}, Env: []string{"MYSQL_PWD=" + firstNonEmpty(c.RootPass, c.Password)}}, "sql", nil
+		env := []string{"MYSQL_PWD=" + firstNonEmpty(c.RootPass, c.Password)}
+		args := []string{"-uroot", "--single-transaction", "--routines", "--databases", c.DBName}
+		if f.dumpInitCommand {
+			return Command{Cmd: append([]string{f.dump, fmt.Sprintf("--init-command=SET SESSION lock_wait_timeout=%d", dumpLockWait)}, args...), Env: env}, "sql", nil
+		}
+		// No option for it: a session takes the server's value when it starts, so that
+		// one is lowered for the moment in which the dump connects.
+		script := fmt.Sprintf(`W=$("$C" -uroot -N -e "SELECT @@global.lock_wait_timeout") || exit 1
+[ "$W" != %[1]d ] || W=DEFAULT
+"$C" -uroot -e "SET GLOBAL lock_wait_timeout=%[1]d" || exit 1
+{ sleep 2; "$C" -uroot -e "SET GLOBAL lock_wait_timeout=$W"; } >/dev/null &
+"$D" "$@"; rc=$?; wait; exit $rc`, dumpLockWait)
+		return Command{Cmd: append([]string{"sh", "-c", script, "sh"}, args...), Env: append(env, "C="+f.client, "D="+f.dump)}, "sql", nil
 	case Redis:
 		return Command{Cmd: []string{"sh", "-c", "redis-cli --no-auth-warning -a \"$REDIS_PASSWORD\" SAVE >/dev/null && cat /data/dump.rdb"}, Env: []string{"REDIS_PASSWORD=" + c.Password}}, "rdb", nil
 	case Mongo:
@@ -560,7 +578,8 @@ func Restore(engine string, shared bool, c Credentials, foreign bool) (Command, 
 			// old server would clobber what the new one just initialised.
 			cmd = append(cmd, "--nsExclude=admin.*", "--nsExclude=config.*")
 		} else {
-			cmd = append(cmd, "--drop")
+			// The server's accounts stay as they are: those of the dump may have an older password.
+			cmd = append(cmd, "--drop", "--nsExclude=admin.system.*")
 		}
 		return Command{Cmd: cmd}, nil
 	case Redis:
@@ -648,31 +667,6 @@ func ParseStats(out string) (size int64, conns int, err error) {
 	return size, conns, err
 }
 
-// SetReadOnly turns writes off (or back on) for the database, used when it exceeds its quota.
-func SetReadOnly(engine string, shared bool, c Credentials, on bool) (Command, error) {
-	switch engine {
-	case Postgres:
-		user := c.Username
-		if shared {
-			user = "postgres"
-		}
-		sql := fmt.Sprintf("ALTER DATABASE %s SET default_transaction_read_only = off;\n", quoteIdent(c.DBName))
-		if on {
-			sql = fmt.Sprintf("ALTER DATABASE %s SET default_transaction_read_only = on;\nSELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid();\n",
-				quoteIdent(c.DBName), quoteLit(c.DBName))
-		}
-		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", "postgres"}, Env: []string{pgAdminEnv}, Stdin: sql}, nil
-	case MySQL, MariaDB:
-		f := myFamilies[engine]
-		sql := fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO %s@'%%';\nFLUSH PRIVILEGES;\n", quoteMy(c.DBName), quoteLit(c.Username))
-		if on {
-			sql = fmt.Sprintf("REVOKE INSERT, UPDATE, CREATE, ALTER, INDEX ON %s.* FROM %s@'%%';\nFLUSH PRIVILEGES;\n", quoteMy(c.DBName), quoteLit(c.Username))
-		}
-		return Command{Cmd: f.cmd("-uroot"), Env: []string{"MYSQL_PWD=" + firstNonEmpty(c.RootPass, c.Password)}, Stdin: sql}, nil
-	}
-	return Command{}, fmt.Errorf("read-only mode is not supported for %s", engine)
-}
-
 // Extra users: "readonly" can read every table, "readwrite" can also change rows.
 // Neither can change the schema; the owner account keeps that.
 
@@ -709,7 +703,10 @@ ALTER DEFAULT PRIVILEGES FOR ROLE %[6]s IN SCHEMA public GRANT %[5]s ON SEQUENCE
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		priv := "SELECT"
-		if role == "readwrite" {
+		switch {
+		case role == "readwrite" && c.ReadOnly:
+			priv = "SELECT, DELETE"
+		case role == "readwrite":
 			priv = "SELECT, INSERT, UPDATE, DELETE"
 		}
 		sql := fmt.Sprintf("CREATE USER %[1]s@'%%' IDENTIFIED BY %[2]s WITH MAX_USER_CONNECTIONS 20;\nGRANT %[3]s ON %[4]s.* TO %[1]s@'%%';\nFLUSH PRIVILEGES;\n",
@@ -764,6 +761,47 @@ func SetPassword(engine string, shared bool, c Credentials, name, password strin
 			Stdin: fmt.Sprintf("ALTER USER %s@'%%' IDENTIFIED BY %s;\nFLUSH PRIVILEGES;\n", quoteLit(name), quoteLit(password))}, nil
 	}
 	return Command{}, fmt.Errorf("not supported for %s", engine)
+}
+
+// SetMainPassword gives the database's own account a new password (c holds the old
+// one) and ends the sessions opened with the old. On a dedicated MySQL or MariaDB
+// server root has the same password and follows. Not for Redis: its password is in
+// the server's command line.
+func SetMainPassword(engine string, shared bool, c Credentials, password string) (Command, error) {
+	switch engine {
+	case Postgres:
+		cmd, err := SetPassword(engine, shared, c, c.Username, password)
+		cmd.Stdin += fmt.Sprintf("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = %s AND pid <> pg_backend_pid() AND backend_type <> 'walsender';\n", quoteLit(c.Username))
+		return cmd, err
+	case MySQL, MariaDB:
+		f := myFamilies[engine]
+		names, pass := quoteLit(c.Username), " IDENTIFIED BY "+quoteLit(password)
+		sql := "ALTER USER IF EXISTS " + names + "@'%'" + pass
+		if !shared {
+			sql += ", 'root'@'%'" + pass + ", 'root'@'localhost'" + pass
+			names += ", 'root'"
+		}
+		script := `set -eu
+printf '%s;\n' "$SQL" | "$C" -uroot
+export MYSQL_PWD="$NEW_PWD"
+k=$("$C" -uroot -N -e "SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist WHERE id <> CONNECTION_ID() AND user IN ($NAMES)")
+printf '%s\n' "$k" | "$C" -uroot --force 2>/dev/null || true`
+		old := firstNonEmpty(c.RootPass, c.Password)
+		return Command{Cmd: []string{"sh", "-c", script}, Env: []string{"MYSQL_PWD=" + old, "NEW_PWD=" + firstNonEmpty(c.RootPass, password), "C=" + f.client, "SQL=" + sql, "NAMES=" + names}}, nil
+	case Mongo:
+		// Open sessions end when the server restarts.
+		return Command{Cmd: []string{"sh", "-c", `mongosh --quiet -u "$MU" -p "$MP" --authenticationDatabase admin --eval 'db.getSiblingDB("admin").changeUserPassword(process.env.MU, process.env.NP)'`},
+			Env: []string{"MU=" + c.Username, "MP=" + c.Password, "NP=" + password}}, nil
+	}
+	return Command{}, fmt.Errorf("not supported for %s", engine)
+}
+
+// StandbyPassword points a PostgreSQL standby at its primary with a new password
+// (c holds the old one).
+func StandbyPassword(c Credentials, password string) Command {
+	return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-U", c.Username, "-d", "postgres"}, Env: []string{pgAdminEnv},
+		Stdin: fmt.Sprintf("SELECT format('ALTER SYSTEM SET primary_conninfo = %%L', replace(current_setting('primary_conninfo'), %s, %s)) \\gexec\nSELECT pg_reload_conf();\n",
+			quoteLit(c.Password), quoteLit(password))}
 }
 
 func firstNonEmpty(v ...string) string {

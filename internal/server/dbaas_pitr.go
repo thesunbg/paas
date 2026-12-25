@@ -568,9 +568,28 @@ func (s *Server) restorePITR(ctx context.Context, src, db *store.Database, base 
 		out, err := s.execOutput(ctx, srv.ID, databases.Command{Cmd: []string{"psql", "-U", db.Username, "-d", "postgres", "-Atc", "SELECT pg_is_in_recovery()"}}, 30*time.Second)
 		if err == nil && strings.TrimSpace(out) == "f" {
 			slog.Info("pitr restore complete", "db", db.Name, "target", target)
-			return nil
+			return s.afterPITR(ctx, db, srv.ID, c)
 		}
 		time.Sleep(3 * time.Second)
 	}
 	return errors.New("recovery did not finish within an hour")
+}
+
+// afterPITR brings what the recovered files say about the server to what the platform
+// says: they carry the password, and the read-only mode, of the restored moment.
+func (s *Server) afterPITR(ctx context.Context, db *store.Database, serverID string, c databases.Credentials) error {
+	cmd, err := databases.SetPassword(db.Engine, false, c, db.Username, c.Password)
+	if err != nil {
+		return err
+	}
+	if _, err := s.execOutput(ctx, serverID, cmd, 30*time.Second); err != nil {
+		return fmt.Errorf("set the password: %w", err)
+	}
+	if cmd, err = databases.SetReadOnly(db.Engine, false, c, false); err != nil {
+		return err
+	}
+	if _, err := s.execOutput(ctx, serverID, cmd, 30*time.Second); err != nil {
+		return fmt.Errorf("allow writes: %w", err)
+	}
+	return nil
 }

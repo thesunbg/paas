@@ -84,7 +84,10 @@ type Server struct {
 	// masterKey seals backups of the platform's own state (state_backup.go).
 	masterKey     []byte
 	bwatch        backupWatch
-	volBackupMu   sync.Mutex
+	dumps         slots
+	volBackups    slots
+	volRetryMu    sync.Mutex
+	volRetry      map[string]time.Time   // service id -> when its volume backup may be tried again
 	netLast       map[string]netCounters // last network counters per instance / node (metricsLoop only)
 	stateBackupMu sync.Mutex
 

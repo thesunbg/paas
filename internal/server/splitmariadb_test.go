@@ -128,7 +128,7 @@ func TestSplitMariaDBMigration(t *testing.T) {
 	res, _ := databases.Restore(got.Engine, true, c, false)
 	ro, _ := databases.SetReadOnly(got.Engine, true, c, true)
 	for name, cmd := range map[string]databases.Command{"backup": bak, "readonly": ro} {
-		if cmd.Env[0] != "MYSQL_PWD=rootpw" || !strings.HasPrefix(cmd.Cmd[0], "mariadb") {
+		if cmd.Env[0] != "MYSQL_PWD=rootpw" || !slices.Contains(cmd.Env, "C=mariadb") {
 			t.Errorf("%s: %v %v", name, cmd.Cmd, cmd.Env)
 		}
 	}

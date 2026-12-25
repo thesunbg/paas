@@ -267,5 +267,9 @@
   "Add user": "Thêm người dùng",
   "The login is": "Tên đăng nhập là",
   "name": "tên",
-  "Read/write users can change rows but not the schema.": "Người dùng đọc/ghi có thể thay đổi dữ liệu nhưng không thể thay đổi schema."
+  "Read/write users can change rows but not the schema.": "Người dùng đọc/ghi có thể thay đổi dữ liệu nhưng không thể thay đổi schema.",
+  "Generate a new main password for {name}? The old one stops working immediately and open connections are closed. Linked services restart with the new one; clients outside the platform need it by hand.": "Tạo mật khẩu chính mới cho {name}? Mật khẩu cũ ngừng hoạt động ngay và các kết nối đang mở bị đóng. Dịch vụ đã liên kết khởi động lại với mật khẩu mới; client bên ngoài nền tảng cần được cập nhật thủ công.",
+  "The database server restarts too.": "Server cơ sở dữ liệu cũng khởi động lại.",
+  "For example when someone who knew it left the team": "Ví dụ khi một người biết mật khẩu đã rời nhóm",
+  "Not available on a shared server: its port would lead to every database on it. Upgrade to a dedicated server first.": "Không dùng được trên server dùng chung: cổng này sẽ dẫn tới mọi cơ sở dữ liệu trên server. Hãy nâng cấp lên server riêng trước."
 }

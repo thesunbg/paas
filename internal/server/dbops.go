@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -120,7 +121,7 @@ func (s *Server) dbCreds(ctx context.Context, db *store.Database) (databases.Cre
 	if err != nil {
 		return databases.Credentials{}, nil, err
 	}
-	c := databases.Credentials{DBName: db.DBName, Username: db.Username, Password: pass, Port: databases.Engines[db.Engine].Port}
+	c := databases.Credentials{DBName: db.DBName, Username: db.Username, Password: pass, Port: databases.Engines[db.Engine].Port, ReadOnly: db.Options.ReadOnly}
 	if db.ServerServiceID == nil {
 		return c, nil, errors.New("database server not provisioned yet")
 	}
@@ -441,8 +442,19 @@ func (s *Server) dropPlacement(ctx context.Context, db *store.Database, serviceI
 	return nil
 }
 
-// backupDatabase dumps a database to a file on the node running its server.
+// backupDatabase dumps a database, after any backup or restore of it that runs.
 func (s *Server) backupDatabase(ctx context.Context, db *store.Database) (*store.Backup, error) {
+	release, err := s.startDump(ctx, db, true)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return s.dumpDatabase(ctx, db)
+}
+
+// dumpDatabase writes a dump to a file on the node running the database's server.
+// The caller holds startDump.
+func (s *Server) dumpDatabase(ctx context.Context, db *store.Database) (*store.Backup, error) {
 	c, srv, err := s.dbCreds(ctx, db)
 	if err != nil {
 		return nil, err
@@ -455,7 +467,7 @@ func (s *Server) backupDatabase(ctx context.Context, db *store.Database) (*store
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join("backups", db.ID, time.Now().UTC().Format("20060102-150405")+"."+ext)
+	path := filepath.Join("backups", db.ID, backupStamp()+"."+ext)
 	b, err := s.store.CreateBackup(ctx, db.ID, in.NodeID, path)
 	if err != nil {
 		return nil, err
@@ -501,6 +513,11 @@ func (s *Server) backupDatabase(ctx context.Context, db *store.Database) (*store
 	return b, nil
 }
 
+// backupStamp names a backup file: the time, and a part that no other backup has.
+func backupStamp() string {
+	return time.Now().UTC().Format("20060102-150405") + "-" + util.RandomToken(4)
+}
+
 // restoreBackup restores a backup into the server db points at. foreign: the dump came from another
 // server (a move), see databases.Restore.
 func (s *Server) restoreBackup(ctx context.Context, db *store.Database, b *store.Backup, foreign bool) error {
@@ -541,27 +558,54 @@ func (s *Server) restoreBackup(ctx context.Context, db *store.Database, b *store
 	return err
 }
 
+func backupDue(db *store.Database) bool {
+	if db.Status != "ready" || db.BackupScheduleHours <= 0 || db.Engine == databases.Redis && db.Mode == "shared" {
+		return false
+	}
+	if db.LastBackupAt == nil {
+		return time.Since(db.CreatedAt) > time.Hour
+	}
+	return time.Since(*db.LastBackupAt) > time.Duration(db.BackupScheduleHours)*time.Hour
+}
+
+// runScheduledBackups starts the backups that are due and returns: those that find
+// no free slot are started by a later tick, the longest overdue first.
 func (s *Server) runScheduledBackups(ctx context.Context) {
 	dbs, err := s.store.AllDatabases(ctx)
 	if err != nil {
 		return
 	}
-	for _, db := range dbs {
-		if db.Status != "ready" || db.BackupScheduleHours <= 0 || db.Engine == databases.Redis && db.Mode == "shared" {
+	dbs = slices.DeleteFunc(dbs, func(db store.Database) bool { return !backupDue(&db) })
+	since := func(db *store.Database) time.Time {
+		if db.LastBackupAt != nil {
+			return *db.LastBackupAt
+		}
+		return db.CreatedAt
+	}
+	slices.SortStableFunc(dbs, func(a, b store.Database) int { return since(&a).Compare(since(&b)) })
+	for i := range dbs {
+		release, err := s.startDump(ctx, &dbs[i], false)
+		if err != nil {
 			continue
 		}
-		due := db.LastBackupAt == nil && time.Since(db.CreatedAt) > time.Hour ||
-			db.LastBackupAt != nil && time.Since(*db.LastBackupAt) > time.Duration(db.BackupScheduleHours)*time.Hour
-		if !due {
-			continue
+		go func() {
+			defer release()
+			s.scheduledBackup(ctx, dbs[i].ID)
+		}()
+	}
+}
+
+func (s *Server) scheduledBackup(ctx context.Context, dbID string) {
+	db, err := s.store.DatabaseByID(ctx, dbID) // another backup may have finished since the list was read
+	if err != nil || !backupDue(db) {
+		return
+	}
+	if _, err := s.dumpDatabase(ctx, db); err != nil {
+		slog.Warn("scheduled backup failed", "db", db.Name, "err", err)
+		if p, perr := s.store.ProjectByID(ctx, db.ProjectID); perr == nil {
+			s.notify(ctx, p.TeamID, "backup.failed", fmt.Sprintf("Backup of database %s/%s failed: %s", p.Slug, db.Name, truncate(err.Error(), 200)), nil)
 		}
-		if _, err := s.backupDatabase(ctx, &db); err != nil {
-			slog.Warn("scheduled backup failed", "db", db.Name, "err", err)
-			if p, perr := s.store.ProjectByID(ctx, db.ProjectID); perr == nil {
-				s.notify(ctx, p.TeamID, "backup.failed", fmt.Sprintf("Backup of database %s/%s failed: %s", p.Slug, db.Name, truncate(err.Error(), 200)), nil)
-			}
-			_ = s.store.TouchDatabaseBackup(ctx, db.ID) // do not retry every minute
-		}
+		_ = s.store.TouchDatabaseBackup(ctx, db.ID) // do not retry every minute
 	}
 }
 

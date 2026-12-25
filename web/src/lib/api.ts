@@ -1685,6 +1685,7 @@ export const api = {
   createDBUser: (id: string, name: string, role: 'readonly' | 'readwrite') => post<DBUserInfo>(`/databases/${e(id)}/users`, { name, role }),
   deleteDBUser: (id: string, user: string) => del(`/databases/${e(id)}/users/${e(user)}`),
   rotateDBUser: (id: string, user: string) => post<{ username: string; password: string }>(`/databases/${e(id)}/users/${e(user)}/password`),
+  rotateDatabasePassword: (id: string) => post<{ username: string; password: string; url: string; restarting: boolean }>(`/databases/${e(id)}/password`),
   pitr: (id: string) => get<PITRInfo>(`/databases/${e(id)}/pitr`),
   setPITR: (id: string, enabled: boolean, retention_days: number) => post<{ enabled: boolean }>(`/databases/${e(id)}/pitr`, { enabled, retention_days }),
   pitrRestore: (id: string, target_time?: string, name?: string) => post<Database>(`/databases/${e(id)}/pitr/restore`, { target_time, name }),
