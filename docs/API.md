@@ -1,11 +1,16 @@
 # REST API
 
-Base URL: `http://<control-plane>:8080/api/v1` (the dashboard domain proxies to it too).
+Base URL: `https://<dashboard domain>/api/v1`. The control plane itself listens on `:8080` without TLS: on an
+installation with HTTPS it answers there only to the edge proxies, to the server itself (`127.0.0.1`) and to load
+balancers that send `X-Forwarded-Proto: https`; others are sent to the https address (`PAAS_ALLOW_PLAIN_HTTP=true` turns this off).
 
 Authentication, any of:
 - `Authorization: Bearer <token>` — a session token from `/auth/login` or an API token (`paas_…`) from `/tokens`.
-- Cookie `paas_session` (set by login/register; used by the dashboard). Cookie-authenticated non-GET requests must be same-origin.
+- Cookie `paas_session`, over HTTPS `__Host-paas_session` (set by login/register; used by the dashboard). Cookie-authenticated non-GET requests must be same-origin.
 - `?access_token=<token>` query parameter, only on the `…/logs/stream` routes (for `EventSource`); other routes ignore it.
+
+Requests that create or change credentials (`/tokens` POST, `/me/password`, `/me/2fa/*`, linking and unlinking GitHub or
+SSO accounts) need a session: API tokens get 403.
 
 Errors are `{"error": "message"}` with a 4xx/5xx status.
 
@@ -16,7 +21,7 @@ AI agents can also use the [MCP endpoint](MCP.md) at `POST /mcp` (same API token
 | Method | Path | Body | Response |
 |---|---|---|---|
 | GET | `/setup` | | `{needs_setup, allow_signup, base_domain, github_login, sso: [{slug, name}]}` (no auth) |
-| POST | `/auth/register` | `{email, password, name}` | `{user, token}`. The first user becomes administrator; later signups need `allow_signup` |
+| POST | `/auth/register` | `{email, password, name, setup_token?}` | `{user, token}`. The first user becomes administrator and needs `setup_token` (in `<data dir>/setup-token` on the server); later signups need `allow_signup` |
 | POST | `/auth/login` | `{email, password}` | `{user, token}`. 403 `{error, sso}` when single sign-on is enforced for the email's domain |
 | POST | `/auth/logout` | | |
 | GET | `/me` | | `{user, teams: [{id, name, slug, role}], setup_pending?}`; `setup_pending` (administrators only) is true until the setup wizard is finished or skipped (an instance that already ran apps before the wizard existed starts with it skipped) |
@@ -245,16 +250,17 @@ Pull / merge requests from forks never get previews. Bitbucket pushes carry no f
 |---|---|---|
 | GET | `/api/v1/users` | All accounts with team counts |
 | POST | `/api/v1/users` | `{email, name?, password?, is_admin?}`; without a password one is generated and returned once |
-| PATCH | `/api/v1/users/{id}` | `{name?, is_admin?, password?, reset_password?, disable_2fa?, verify_email?}`; `verify_email` confirms that the account belongs to the owner of its address |
-| DELETE | `/api/v1/users/{id}` | |
+| PATCH | `/api/v1/users/{id}` | `{name?, is_admin?, password?, reset_password?, disable_2fa?, verify_email?}`; `verify_email` confirms that the account belongs to the owner of its address. A password reset signs the account out everywhere and removes its API tokens and linked GitHub and SSO accounts |
+| DELETE | `/api/v1/users/{id}` | 409 while a team with projects has no other member |
 
 ## Sign in with GitHub
 
 Uses the GitHub App's user authorization (no separate OAuth app). `GET /api/v1/auth/github` starts it;
 GitHub returns to the app callback URL. Accounts are matched by linked GitHub id, then by verified email;
 otherwise a new account is created when sign-up is open. Accounts with 2FA finish with
-`POST /api/v1/auth/github/2fa {pending, code}`. Signed-in users link with `GET /api/v1/me/github/link`
-and unlink with `DELETE /api/v1/me/github`.
+`POST /api/v1/auth/github/2fa {pending, code}`. Signed-in users link with `POST /api/v1/me/github/link`
+(returns `{url}` to open) and unlink with `DELETE /api/v1/me/github`, which also ends the sessions opened through GitHub.
+Administrators, accounts linked to another GitHub user and accounts that were unlinked are never linked by email alone.
 
 ## Single sign-on (OpenID Connect)
 
@@ -268,12 +274,12 @@ refetched on key rotation), `iss`, `aud`, `azp`, `exp` and `nonce` are checked.
 | GET | `/api/v1/auth/oidc/{slug}` | starts a sign-in (no auth); the callback redirects to `/#/` with a session cookie, or to `/#/login?sso_error=…` / `?sso_2fa=<pending>` |
 | POST | `/api/v1/auth/2fa` | `{pending, code}` finishes an SSO or GitHub sign-in when the account has 2FA and the provider does not skip it |
 | GET | `/api/v1/me/oidc` | providers linked to the signed-in account `[{provider_id, provider_slug, provider_name, email, created_at}]` |
-| GET | `/api/v1/me/oidc/{slug}/link` | links the provider to the signed-in account (browser redirect) |
+| POST | `/api/v1/me/oidc/{slug}/link` | starts linking the provider to the signed-in account; returns `{url}` to open in the same browser |
 | DELETE | `/api/v1/me/oidc/{slug}` | unlinks it (refused when it is the only way in under enforced SSO) |
 | GET | `/api/v1/admin/oidc` | `{providers, redirect_uri}`; the client secret is never returned (`has_secret`) |
 | POST | `/api/v1/admin/oidc` | `{name, slug?, issuer, client_id, client_secret?, scopes?, enabled?, trusted_domains?, allowed_domains?, enforce_domains?, auto_provision?, default_team_id?, default_role?, groups_claim?, group_roles?: [{group, team_id, role}], skip_totp?}`; discovery is checked first. 201 |
 | PATCH | `/api/v1/admin/oidc/{id}` | same fields, all optional; an empty `client_secret` keeps the stored one |
-| DELETE | `/api/v1/admin/oidc/{id}` | removes the provider and its links |
+| DELETE | `/api/v1/admin/oidc/{id}` | removes the provider, its links and the sessions opened through it |
 
 Which account an identity signs in to: a linked identity (provider + `sub`) signs in to its account.
 Otherwise the provider must report `email_verified: true`; an existing account with that email is
@@ -284,7 +290,8 @@ it over: its password, 2FA, sessions, API tokens and linked accounts are removed
 only with `auto_provision` (added to `default_team_id` with `default_role`). `allowed_domains` limits
 every sign-in to verified emails in those domains. `group_roles` sets team roles from the groups claim
 at each sign-in (highest role wins; owners untouched; memberships are not removed). `skip_totp`
-(default true) trusts the provider's MFA; turn it off to ask accounts with 2FA for their code.
+(default false) trusts the provider's MFA: accounts with 2FA here are not asked for their code. Changing `issuer`
+removes the provider's links; that, disabling it, or newly enforcing a domain signs out the sessions it no longer allows.
 `enforce_domains` refuses password and GitHub sign-in (and sign-up) for those domains, except for the
 instance owner (the first administrator), whose password stays as a break-glass login; API tokens keep working.
 

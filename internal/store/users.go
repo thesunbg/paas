@@ -56,6 +56,17 @@ func (s *Store) UpdatePassword(ctx context.Context, id, hash string) error {
 	return err
 }
 
+// ChangePassword replaces the password the holder proved to know, unless it (or the
+// session they are using) was replaced meanwhile: then it returns ErrConflict.
+func (s *Store) ChangePassword(ctx context.Context, id, sessionHash, oldHash, hash string) error {
+	tag, err := s.q(ctx).Exec(ctx, `UPDATE users SET password_hash=$3 WHERE id=$1 AND password_hash=$2
+		AND EXISTS (SELECT 1 FROM sessions WHERE token_hash=$4 AND user_id=$1 AND expires_at > now())`, id, oldHash, hash, sessionHash)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return err
+}
+
 // VerifyEmail records that the account's holder owns its email address.
 func (s *Store) VerifyEmail(ctx context.Context, id string) error {
 	_, err := s.q(ctx).Exec(ctx, `UPDATE users SET email_verified=true WHERE id=$1`, id)
@@ -91,9 +102,43 @@ func (s *Store) DeleteAllSessions(ctx context.Context) error {
 
 // Sessions.
 
-func (s *Store) CreateSession(ctx context.Context, tokenHash, userID string, expires time.Time) error {
-	_, err := s.q(ctx).Exec(ctx, `INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1,$2,$3)`, tokenHash, userID, expires)
+// SignIn says how a session was opened: it ends when that way in is taken away.
+type SignIn struct {
+	Method     string // "" password, "github", "oidc"
+	ProviderID string // of an "oidc" sign-in
+}
+
+// CreateSession opens a session for u, unless the password changed since u was read
+// (ErrConflict): a reset ends every session, also those being opened.
+func (s *Store) CreateSession(ctx context.Context, tokenHash string, u *User, how SignIn, expires time.Time) error {
+	tag, err := s.q(ctx).Exec(ctx, `INSERT INTO sessions (token_hash, user_id, expires_at, method, provider_id)
+		SELECT $1, id, $3, $5, NULLIF($6,'')::uuid FROM users WHERE id=$2 AND password_hash=$4 FOR SHARE`,
+		tokenHash, u.ID, expires, u.PasswordHash, how.Method, how.ProviderID)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
 	return err
+}
+
+// EndSignIns closes the user's sessions that were opened with how, except keep.
+func (s *Store) EndSignIns(ctx context.Context, userID string, how SignIn, keep string) error {
+	_, err := s.q(ctx).Exec(ctx, `DELETE FROM sessions WHERE user_id=$1 AND method=$2 AND provider_id IS NOT DISTINCT FROM NULLIF($3,'')::uuid AND token_hash <> $4`,
+		userID, how.Method, how.ProviderID, keep)
+	return err
+}
+
+// UnlinkIdentities removes every external account the user signs in with.
+func (s *Store) UnlinkIdentities(ctx context.Context, userID string) error {
+	return pgx.BeginFunc(ctx, s.q(ctx), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM oidc_identities WHERE user_id=$1`, userID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM oidc_logins WHERE link_user_id=$1`, userID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE users SET github_unlinked = github_unlinked OR github_id IS NOT NULL, github_id=NULL, github_login=NULL WHERE id=$1`, userID)
+		return err
+	})
 }
 
 func (s *Store) UserBySession(ctx context.Context, tokenHash string) (*User, error) {
@@ -135,11 +180,15 @@ type APIToken struct {
 	CreatedAt  time.Time  `json:"created_at"`
 }
 
-func (s *Store) CreateAPIToken(ctx context.Context, userID, name, tokenHash string) (*APIToken, error) {
+// CreateAPIToken mints a token for the holder of a session, or returns ErrNotFound when
+// that session ended. The row lock makes a revocation wait for this insert, so that it
+// removes the new token too.
+func (s *Store) CreateAPIToken(ctx context.Context, sessionHash, name, tokenHash string) (*APIToken, error) {
 	var t APIToken
-	err := s.q(ctx).QueryRow(ctx, `INSERT INTO api_tokens (user_id, name, token_hash) VALUES ($1,$2,$3) RETURNING id, name, last_used_at, created_at`,
-		userID, name, tokenHash).Scan(&t.ID, &t.Name, &t.LastUsedAt, &t.CreatedAt)
-	return &t, err
+	err := s.q(ctx).QueryRow(ctx, `WITH holder AS (SELECT user_id FROM sessions WHERE token_hash=$1 AND expires_at > now() FOR UPDATE)
+		INSERT INTO api_tokens (user_id, name, token_hash) SELECT user_id, $2, $3 FROM holder RETURNING id, name, last_used_at, created_at`,
+		sessionHash, name, tokenHash).Scan(&t.ID, &t.Name, &t.LastUsedAt, &t.CreatedAt)
+	return &t, notFound(err)
 }
 
 func (s *Store) ListAPITokens(ctx context.Context, userID string) ([]APIToken, error) {
@@ -272,10 +321,10 @@ func (s *Store) UserByGitHubID(ctx context.Context, id int64) (*User, error) {
 // LinkGitHub attaches (or with id 0 detaches) a GitHub account.
 func (s *Store) LinkGitHub(ctx context.Context, userID string, id int64, login string) error {
 	if id == 0 {
-		_, err := s.q(ctx).Exec(ctx, `UPDATE users SET github_id=NULL, github_login=NULL WHERE id=$1`, userID)
+		_, err := s.q(ctx).Exec(ctx, `UPDATE users SET github_id=NULL, github_login=NULL, github_unlinked=true WHERE id=$1`, userID)
 		return err
 	}
-	_, err := s.q(ctx).Exec(ctx, `UPDATE users SET github_id=$2, github_login=$3 WHERE id=$1`, userID, id, login)
+	_, err := s.q(ctx).Exec(ctx, `UPDATE users SET github_id=$2, github_login=$3, github_unlinked=false WHERE id=$1`, userID, id, login)
 	return err
 }
 
@@ -302,7 +351,36 @@ func (s *Store) ListUsers(ctx context.Context) ([]UserSummary, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) UpdateUser(ctx context.Context, id, name string, admin bool) error {
-	_, err := s.q(ctx).Exec(ctx, `UPDATE users SET name=$2, is_admin=$3 WHERE id=$1`, id, name, admin)
+// UpdateUser changes what is given (nil: left alone). byAdmin must still be an administrator.
+func (s *Store) UpdateUser(ctx context.Context, id string, name *string, admin *bool, byAdmin string) error {
+	tag, err := s.q(ctx).Exec(ctx, `UPDATE users SET name=COALESCE($2, name), is_admin=COALESCE($3, is_admin)
+		WHERE id=$1 AND EXISTS (SELECT 1 FROM users a WHERE a.id=$4 AND a.is_admin)`, id, name, admin, byAdmin)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
 	return err
+}
+
+// MayAutoLinkGitHub reports whether a GitHub account with the same verified address may
+// be connected without asking: not to administrators, over another one, or after the
+// holder disconnected it.
+func (s *Store) MayAutoLinkGitHub(ctx context.Context, userID string) (bool, error) {
+	var ok bool
+	err := s.q(ctx).QueryRow(ctx, `SELECT NOT is_admin AND github_id IS NULL AND NOT github_unlinked FROM users WHERE id=$1`, userID).Scan(&ok)
+	return ok, notFound(err)
+}
+
+// OrphanedTeams lists the teams with projects that only this user belongs to.
+func (s *Store) OrphanedTeams(ctx context.Context, userID string) ([]Team, error) {
+	rows, err := s.q(ctx).Query(ctx, `SELECT t.id, t.name, t.slug, t.created_at FROM teams t JOIN memberships m ON m.team_id=t.id AND m.user_id=$1
+		WHERE NOT t.is_system AND NOT EXISTS (SELECT 1 FROM memberships o WHERE o.team_id=t.id AND o.user_id<>$1)
+		AND EXISTS (SELECT 1 FROM projects p WHERE p.team_id=t.id) ORDER BY t.created_at`, userID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Team, error) {
+		var t Team
+		err := r.Scan(&t.ID, &t.Name, &t.Slug, &t.CreatedAt)
+		return t, err
+	})
 }

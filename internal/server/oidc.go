@@ -125,47 +125,60 @@ func (s *Server) oauthConfig(p *store.OIDCProvider, c *oidcClient, redirect stri
 
 // GET /api/v1/auth/oidc/{provider} starts a sign-in.
 func (s *Server) handleOIDCLoginStart(w http.ResponseWriter, r *http.Request) {
-	s.startOIDC(w, r, nil, "/#/login")
+	fail := func(msg string) { http.Redirect(w, r, withQuery("/#/login", "sso_error", msg), http.StatusFound) }
+	if to, err := s.startOIDC(w, r, nil); err != nil {
+		fail(err.Error())
+	} else {
+		http.Redirect(w, r, to, http.StatusFound)
+	}
 }
 
-// GET /api/v1/me/oidc/{provider}/link links a provider to the signed-in account.
+// POST /api/v1/me/oidc/{provider}/link starts linking a provider to the signed-in account: {url}.
 func (s *Server) handleOIDCLinkStart(w http.ResponseWriter, r *http.Request) {
 	id := currentUser(r).ID
-	s.startOIDC(w, r, &id, "/#/settings/security")
+	to, err := s.startOIDC(w, r, &id)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]string{"url": to})
 }
 
-func (s *Server) startOIDC(w http.ResponseWriter, r *http.Request, linkUser *string, failPath string) {
+func oidcCookieName(r *http.Request) string {
+	if isHTTPS(r) {
+		return "__Host-" + oidcStateCookie
+	}
+	return oidcStateCookie
+}
+
+// startOIDC prepares a sign-in (or a link) and returns the provider's page to go to.
+func (s *Server) startOIDC(w http.ResponseWriter, r *http.Request, linkUser *string) (string, error) {
 	ctx := r.Context()
-	fail := func(msg string) { http.Redirect(w, r, withQuery(failPath, "sso_error", msg), http.StatusFound) }
 	p, err := s.store.OIDCProviderBySlug(ctx, r.PathValue("provider"))
 	if err != nil || !p.Enabled {
-		fail("unknown sign-in provider")
-		return
+		return "", errors.New("unknown sign-in provider")
 	}
 	c, err := s.oidcClientFor(ctx, p)
 	if err != nil {
 		slog.Warn("oidc discovery", "provider", p.Slug, "err", err)
-		fail(p.Name + " is not reachable right now")
-		return
+		return "", errors.New(p.Name + " is not reachable right now")
 	}
 	redirect := s.baseURL(r) + oidcCallback
 	cfg, err := s.oauthConfig(p, c, redirect)
 	if err != nil {
-		fail(err.Error())
-		return
+		return "", err
 	}
 	state, nonce, verifier := util.RandomToken(32), util.RandomToken(16), oauth2.GenerateVerifier()
 	if err := s.store.CreateOIDCLogin(ctx, util.HashToken(state), &store.OIDCLogin{ProviderID: p.ID, Nonce: nonce, Verifier: verifier,
 		RedirectURI: redirect, LinkUserID: linkUser}, time.Now().Add(oidcLoginTTL)); err != nil {
-		fail(err.Error())
-		return
+		return "", err
 	}
 	// The cookie binds the state to this browser, so an attacker cannot make a
 	// victim finish a sign-in the attacker started (login CSRF). Lax: the
 	// provider's redirect back is a top-level GET.
-	http.SetCookie(w, &http.Cookie{Name: oidcStateCookie, Value: state, Path: oidcCallback, HttpOnly: true, SameSite: http.SameSiteLaxMode,
-		Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", MaxAge: int(oidcLoginTTL.Seconds())})
-	http.Redirect(w, r, cfg.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier)), http.StatusFound)
+	http.SetCookie(w, &http.Cookie{Name: oidcCookieName(r), Value: state, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: isHTTPS(r), MaxAge: int(oidcLoginTTL.Seconds())})
+	return cfg.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier)), nil
 }
 
 // oidcResult is what a verified ID token says about the user.
@@ -183,9 +196,9 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	failPath := "/#/login"
 	fail := func(msg string) { http.Redirect(w, r, withQuery(failPath, "sso_error", msg), http.StatusFound) }
-	http.SetCookie(w, &http.Cookie{Name: oidcStateCookie, Value: "", Path: oidcCallback, MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: oidcCookieName(r), Value: "", Path: "/", Secure: isHTTPS(r), HttpOnly: true, MaxAge: -1})
 	state := q.Get("state")
-	c, err := r.Cookie(oidcStateCookie)
+	c, err := r.Cookie(oidcCookieName(r))
 	if state == "" || err != nil || subtle.ConstantTimeCompare([]byte(c.Value), []byte(state)) != 1 {
 		fail("the sign-in did not start in this browser or expired; please try again")
 		return
@@ -197,6 +210,10 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if login.LinkUserID != nil {
 		failPath = "/#/settings/security"
+		if u := s.sessionUser(r); u == nil || u.ID != *login.LinkUserID {
+			fail("sign in to the account you want to connect, then try again")
+			return
+		}
 	}
 	p, err := s.store.OIDCProviderByID(ctx, login.ProviderID)
 	if err != nil || !p.Enabled {
@@ -225,7 +242,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	s.applyGroupRoles(ctx, p, u, res.Groups)
 	if u.TOTPEnabled && !p.SkipTOTP {
-		pending, err := s.signState(ctx, ghState{Kind: "2fa", UserID: u.ID})
+		pending, err := s.signState(ctx, ghState{Kind: "2fa", UserID: u.ID, Method: "oidc", ProviderID: p.ID})
 		if err != nil {
 			fail(err.Error())
 			return
@@ -233,7 +250,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, withQuery("/#/login", "sso_2fa", pending), http.StatusFound)
 		return
 	}
-	if _, err := s.newSession(w, r, u); err != nil {
+	if _, err := s.newSession(w, r, u, store.SignIn{Method: "oidc", ProviderID: p.ID}); err != nil {
 		fail(err.Error())
 		return
 	}
@@ -365,6 +382,10 @@ func (s *Server) oidcUser(r *http.Request, p *store.OIDCProvider, res *oidcResul
 		explicit := fmt.Errorf("an account with %s already exists: sign in with your password and link %s under Settings → Security", res.Email, p.Name)
 		if !inDomains(res.Email, p.TrustedDomains) || existing.IsAdmin {
 			return nil, explicit
+		}
+		if s.hasIdentity(ctx, existing.ID, p.ID) {
+			// The address moved to someone else at the provider; the account did not.
+			return nil, fmt.Errorf("the account with %s is linked to another %s user; ask an administrator", res.Email, p.Name)
 		}
 		if !existing.EmailVerified {
 			// Anyone could have registered this address: the provider just proved who
@@ -524,6 +545,10 @@ func (s *Server) handleOIDCUnlink(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.store.UnlinkOIDC(ctx, p.ID, u.ID); err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	if err := s.store.EndSignIns(ctx, u.ID, store.SignIn{Method: "oidc", ProviderID: p.ID}, currentSessionHash(r)); err != nil {
 		writeError(w, 500, err.Error())
 		return
 	}
@@ -736,7 +761,7 @@ func (s *Server) handleCreateOIDCProvider(w http.ResponseWriter, r *http.Request
 		writeError(w, 400, err.Error())
 		return
 	}
-	p := &store.OIDCProvider{Enabled: true, SkipTOTP: true}
+	p := &store.OIDCProvider{Enabled: true}
 	s.saveOIDCProvider(w, r, p, &in, 201)
 }
 
@@ -760,6 +785,10 @@ func (s *Server) handleUpdateOIDCProvider(w http.ResponseWriter, r *http.Request
 
 func (s *Server) saveOIDCProvider(w http.ResponseWriter, r *http.Request, p *store.OIDCProvider, in *oidcProviderInput, status int) {
 	ctx := r.Context()
+	enforced := []string{} // what p enforced before
+	if p.ID != "" && p.Enabled {
+		enforced = slices.Clone(p.EnforceDomains)
+	}
 	if err := s.applyOIDCInput(ctx, p, in); err != nil {
 		writeError(w, 400, err.Error())
 		return
@@ -780,6 +809,17 @@ func (s *Server) saveOIDCProvider(w http.ResponseWriter, r *http.Request, p *sto
 	}
 	s.oidc.forget(saved.ID)
 	u := currentUser(r)
+	added := slices.DeleteFunc(slices.Clone(saved.EnforceDomains), func(d string) bool { return slices.Contains(enforced, d) })
+	if saved.Enabled && len(added) > 0 {
+		owner, err := s.store.InstanceOwnerID(ctx)
+		if err == nil {
+			err = s.store.EndSessionsOutside(ctx, saved.ID, added, owner, currentSessionHash(r))
+		}
+		if err != nil {
+			writeError(w, 500, "the provider is saved, but signing out the accounts of its domains failed: "+err.Error())
+			return
+		}
+	}
 	s.store.Audit(ctx, &u.ID, nil, "oidc.provider.save", saved.Slug)
 	writeJSON(w, status, map[string]any{"provider": saved, "has_secret": saved.ClientSecretEnc != ""})
 }

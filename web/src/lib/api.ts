@@ -1497,6 +1497,9 @@ export const api = {
   /** Completes a GitHub or SSO sign-in that needs the two-factor code. */
   login2FA: (pending: string, code: string) => post<AuthResponse>('/auth/2fa', { pending, code }),
   myOIDC: () => get<OIDCIdentity[]>('/me/oidc'),
+  /** The provider's page where the signed-in user confirms the link. */
+  linkMyOIDC: (slug: string) => post<{ url: string }>(`/me/oidc/${e(slug)}/link`),
+  linkMyGitHub: () => post<{ url: string }>('/me/github/link'),
   unlinkMyOIDC: (slug: string) => del(`/me/oidc/${e(slug)}`),
   oidcProviders: () => get<{ providers: OIDCProvider[]; redirect_uri: string }>('/admin/oidc'),
   createOIDCProvider: (p: OIDCProviderInput) => post<{ provider: OIDCProvider }>('/admin/oidc', p),
@@ -1522,7 +1525,8 @@ export const api = {
 
   // Auth
   setup: () => get<SetupStatus>('/setup'),
-  register: (email: string, password: string, name: string) => post<AuthResponse>('/auth/register', { email, password, name }),
+  register: (email: string, password: string, name: string, setup_token?: string) =>
+    post<AuthResponse>('/auth/register', { email, password, name, setup_token }),
   login: (email: string, password: string, code?: string) => post<AuthResponse>('/auth/login', code ? { email, password, code } : { email, password }),
   twoFactorSetup: () => post<TwoFactorSetup>('/me/2fa/setup'),
   twoFactorEnable: (code: string) => post<{ status: string }>('/me/2fa/enable', { code }),

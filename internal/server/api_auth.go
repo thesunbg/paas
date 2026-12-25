@@ -2,13 +2,18 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/mail"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -42,7 +47,8 @@ type credentialsInput struct {
 	Email    string `json:"email"`
 	Password string `json:"password"`
 	Name     string `json:"name"`
-	Code     string `json:"code"` // two-factor code
+	Code     string `json:"code"`        // two-factor code
+	Setup    string `json:"setup_token"` // first account of an installation
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -60,15 +66,36 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "password must be at least 8 characters")
 		return
 	}
-	release := s.store.AdvisoryLock(r.Context(), "register")
-	defer release()
 	n, err := s.store.CountUsers(r.Context())
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return
 	}
 	first := n == 0
-	if !first {
+	if first {
+		// Whoever reaches a new installation first is not necessarily who installed it.
+		key := "setup|" + clientAddr(r)
+		if !loginGuard.allowed(key, maxPerEmailIP) {
+			writeError(w, 429, "too many failed attempts; try again in 15 minutes")
+			return
+		}
+		want, err := s.setupToken(r.Context())
+		if err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(in.Setup)), []byte(want)) != 1 {
+			loginGuard.fail(key)
+			writeJSON(w, 403, map[string]any{"setup_token": true, "error": "the setup token is wrong or missing: the installer printed it, and it is in " + s.setupTokenFile() + " on the server"})
+			return
+		}
+		release := s.store.AdvisoryLock(r.Context(), "register")
+		defer release()
+		if n, err := s.store.CountUsers(r.Context()); err != nil || n > 0 {
+			writeError(w, 409, "the first account was just created; sign in")
+			return
+		}
+	} else {
 		signup, _ := s.store.GetSetting(r.Context(), settingAllowSignup)
 		if signup != "true" {
 			writeError(w, 403, "registration is closed; ask an administrator to invite you")
@@ -92,7 +119,62 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err.Error())
 		return
 	}
+	if first {
+		s.dropSetupToken(r.Context())
+	}
 	s.startSession(w, r, u)
+}
+
+const settingSetupToken = "setup_token"
+
+func (s *Server) setupTokenFile() string { return filepath.Join(s.cfg.DataDir, "setup-token") }
+
+// setupToken is the secret that whoever creates the first account must know. It is
+// made once for all control planes; each keeps a copy only root can read.
+func (s *Server) setupToken(ctx context.Context) (string, error) {
+	if s.cfg.SetupToken != "" {
+		return s.cfg.SetupToken, nil
+	}
+	if _, err := s.store.Q(ctx).Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1,$2) ON CONFLICT (key) DO NOTHING`,
+		settingSetupToken, s.box.MustEncrypt(util.RandomToken(16))); err != nil {
+		return "", err
+	}
+	enc, err := s.store.GetSetting(ctx, settingSetupToken)
+	if err != nil {
+		return "", err
+	}
+	tok, err := s.box.Decrypt(enc)
+	if err != nil {
+		return "", err
+	}
+	if s.cfg.DataDir == "" {
+		return tok, nil
+	}
+	if have, err := os.ReadFile(s.setupTokenFile()); err != nil || strings.TrimSpace(string(have)) != tok {
+		if err := os.WriteFile(s.setupTokenFile(), []byte(tok+"\n"), 0o600); err != nil {
+			return "", fmt.Errorf("write the setup token: %w", err)
+		}
+	}
+	return tok, nil
+}
+
+func (s *Server) dropSetupToken(ctx context.Context) {
+	_ = s.store.DeleteSetting(ctx, settingSetupToken)
+	_ = os.Remove(s.setupTokenFile())
+}
+
+// announceSetup prepares the setup token of an installation without accounts.
+func (s *Server) announceSetup(ctx context.Context) {
+	n, err := s.store.CountUsers(ctx)
+	if err != nil || n > 0 {
+		_ = os.Remove(s.setupTokenFile())
+		return
+	}
+	if _, err := s.setupToken(ctx); err != nil {
+		slog.Error("setup token", "err", err)
+		return
+	}
+	slog.Info("no account yet: create the administrator in the dashboard with the setup token", "file", s.setupTokenFile())
 }
 
 func (s *Server) createUser(r *http.Request, in credentialsInput, admin bool) (*store.User, error) {
@@ -119,6 +201,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var in credentialsInput
 	if err := decode(r, &in); err != nil {
 		writeError(w, 400, err.Error())
+		return
+	}
+	if len(in.Email) > 254 { // the longest address there is
+		writeError(w, 401, "invalid email or password")
 		return
 	}
 	email, ip := strings.ToLower(strings.TrimSpace(in.Email)), clientAddr(r)
@@ -157,7 +243,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 401, map[string]any{"error": "two-factor code required", "two_factor": true})
 			return
 		}
+		key := "2fa:" + u.ID
+		if !loginGuard.allowed(key, maxPer2FA) {
+			writeError(w, 429, "too many failed attempts; try again in 15 minutes")
+			return
+		}
 		if !s.verifyTOTP(r.Context(), u.ID, secret, in.Code) {
+			loginGuard.fail(key)
 			failed()
 			writeJSON(w, 401, map[string]any{"error": "invalid two-factor code", "two_factor": true})
 			return
@@ -176,8 +268,12 @@ func (s *Server) verifyTOTP(ctx context.Context, userID, secret, code string) bo
 	return err == nil && used
 }
 
-func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.User) {
-	tok, err := s.newSession(w, r, u)
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.User, how ...store.SignIn) {
+	tok, err := s.newSession(w, r, u, how...)
+	if errors.Is(err, store.ErrConflict) {
+		writeError(w, 401, "the password was just changed; sign in again")
+		return
+	}
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return
@@ -186,26 +282,30 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.U
 }
 
 // newSession creates a session and sets its cookie.
-func (s *Server) newSession(w http.ResponseWriter, r *http.Request, u *store.User) (string, error) {
+func (s *Server) newSession(w http.ResponseWriter, r *http.Request, u *store.User, how ...store.SignIn) (string, error) {
 	tok := util.RandomToken(32)
-	if err := s.store.CreateSession(r.Context(), util.HashToken(tok), u.ID, time.Now().Add(sessionTTL)); err != nil {
+	var by store.SignIn
+	if len(how) > 0 {
+		by = how[0]
+	}
+	if err := s.store.CreateSession(r.Context(), util.HashToken(tok), u, by, time.Now().Add(sessionTTL)); err != nil {
 		return "", err
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookie, Value: tok, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
-		Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", MaxAge: int(sessionTTL.Seconds()),
+		Name: sessionCookieName(r), Value: tok, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: isHTTPS(r), MaxAge: int(sessionTTL.Seconds()),
 	})
 	return tok, nil
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(sessionCookie); err == nil {
-		_ = s.store.DeleteSession(r.Context(), util.HashToken(c.Value))
+	if tok := sessionFromCookie(r); tok != "" {
+		_ = s.store.DeleteSession(r.Context(), util.HashToken(tok))
 	}
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		_ = s.store.DeleteSession(r.Context(), util.HashToken(strings.TrimPrefix(h, "Bearer ")))
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: sessionCookieName(r), Value: "", Path: "/", Secure: isHTTPS(r), HttpOnly: true, MaxAge: -1})
 	writeJSON(w, 200, map[string]string{"status": "ok"})
 }
 
@@ -244,7 +344,12 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash, _ := bcrypt.GenerateFromPassword([]byte(in.New), bcrypt.DefaultCost)
-	if err := s.store.UpdatePassword(r.Context(), u.ID, string(hash)); err != nil {
+	err := s.store.ChangePassword(r.Context(), u.ID, currentSessionHash(r), u.PasswordHash, string(hash))
+	if errors.Is(err, store.ErrConflict) {
+		writeError(w, 409, "the password was just changed elsewhere; sign in again")
+		return
+	}
+	if err != nil {
 		writeError(w, 500, err.Error())
 		return
 	}
@@ -273,7 +378,11 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok := "paas_" + util.RandomToken(24)
-	t, err := s.store.CreateAPIToken(r.Context(), currentUser(r).ID, in.Name, util.HashToken(tok))
+	t, err := s.store.CreateAPIToken(r.Context(), currentSessionHash(r), in.Name, util.HashToken(tok))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, 401, "invalid or expired credentials")
+		return
+	}
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return
@@ -541,7 +650,11 @@ func (g *attemptGuard) recent(key string) []time.Time {
 			keep = append(keep, t)
 		}
 	}
-	g.failures[key] = keep
+	if len(keep) == 0 {
+		delete(g.failures, key)
+	} else {
+		g.failures[key] = keep
+	}
 	return keep
 }
 
@@ -555,19 +668,52 @@ func (g *attemptGuard) fail(key string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.failures[key] = append(g.recent(key), time.Now())
-	if len(g.failures) > 100000 {
-		g.failures = map[string][]time.Time{}
+	if len(g.failures) <= maxGuardKeys {
+		return
+	}
+	for k := range g.failures {
+		g.recent(k)
+	}
+	// Still full: single failures go first, so that a flood of made-up addresses
+	// does not lift the lock on an account under attack.
+	for _, few := range []int{1, maxPerEmail} {
+		for k, f := range g.failures {
+			if len(g.failures) <= maxGuardKeys*9/10 {
+				return
+			}
+			if k != key && len(f) <= few {
+				delete(g.failures, k)
+			}
+		}
 	}
 }
 
-// clientAddr is the caller's IP. Behind the local edge proxy (a loopback peer)
+const maxGuardKeys = 100000
+
+// edgePeers holds the addresses that the edge proxies on other nodes come from.
+var edgePeers atomic.Pointer[map[string]bool]
+
+// trustedPeer reports whether the request comes from an edge proxy of the cluster.
+func trustedPeer(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	peers := edgePeers.Load()
+	return peers != nil && (*peers)[host]
+}
+
+// clientAddr is the caller's IP. Behind an edge proxy of the cluster
 // the last X-Forwarded-For entry, which that proxy appends, is the real client.
 func clientAddr(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+	if trustedPeer(r) {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			parts := strings.Split(xff, ",")
 			if last := strings.TrimSpace(parts[len(parts)-1]); net.ParseIP(last) != nil {
@@ -590,6 +736,21 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := s.store.UserByID(r.Context(), id); err != nil {
 		writeError(w, 404, "user not found")
+		return
+	}
+	// What a team runs must keep having someone to answer for it.
+	teams, err := s.store.OrphanedTeams(r.Context(), id)
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	if len(teams) > 0 {
+		names := make([]string, len(teams))
+		for i, t := range teams {
+			names[i] = t.Name
+		}
+		writeJSON(w, 409, map[string]any{"teams": teams,
+			"error": "nobody else belongs to " + strings.Join(names, ", ") + ", and its projects keep running: delete them or add another member first"})
 		return
 	}
 	if _, err := s.store.Q(r.Context()).Exec(r.Context(), `DELETE FROM users WHERE id=$1`, id); err != nil {

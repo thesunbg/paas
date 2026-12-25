@@ -70,6 +70,7 @@ type Server struct {
 	evictMu   sync.Mutex
 	evictedOn map[string]time.Time // node id -> last eviction, per service key "svc/node"
 
+	terms termCount
 	beats beatQueue
 	wake  *wakeGroup
 	http  *http.Server
@@ -229,6 +230,7 @@ func (s *Server) Run(ctx context.Context) error {
 	if err := s.hub.Start(); err != nil {
 		return err
 	}
+	s.announceSetup(ctx)
 	go s.reportControlPlaneLoop(ctx)
 	s.loadStorageSettings(ctx)
 	go s.resumeSSHInstalls(ctx)
@@ -249,7 +251,7 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}()
 
-	s.http = &http.Server{Addr: s.cfg.HTTPAddr, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}
+	s.http = &http.Server{Addr: s.cfg.HTTPAddr, Handler: s.secureTransport(s.routes()), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}
 	errc := make(chan error, 1)
 	go func() { errc <- s.http.ListenAndServe() }()
 	slog.Info("control plane listening", "http", s.cfg.HTTPAddr, "nats", s.cfg.NATSAddr, "base_domain", s.cfg.BaseDomain, "version", s.version())

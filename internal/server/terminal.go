@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -25,7 +26,55 @@ import (
 // text frames carry JSON control messages: {cols, rows} from the browser,
 // {exit} or {error} to it.
 
-const termMaxDuration = 12 * time.Hour
+const (
+	termMaxDuration  = 12 * time.Hour
+	termWriteTimeout = 10 * time.Second
+	maxUserTerms     = 10
+)
+
+// termCount counts the open terminals of each user.
+type termCount struct {
+	mu   sync.Mutex
+	open map[string]int
+}
+
+func (c *termCount) take(user string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.open == nil {
+		c.open = map[string]int{}
+	}
+	if c.open[user] >= maxUserTerms {
+		return false
+	}
+	c.open[user]++
+	return true
+}
+
+func (c *termCount) release(user string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.open[user]--; c.open[user] <= 0 {
+		delete(c.open, user)
+	}
+}
+
+// mayStill checks again what opened a long-lived connection: the credential and the
+// role. A database error does not end it.
+func (s *Server) mayStill(ctx context.Context, c credential, teamID, min string) bool {
+	u, err := s.credentialUser(ctx, c)
+	if err != nil {
+		return !errors.Is(err, store.ErrNotFound)
+	}
+	if u.IsAdmin {
+		return true
+	}
+	role, err := s.store.MemberRole(ctx, teamID, u.ID)
+	if err != nil {
+		return !errors.Is(err, store.ErrNotFound)
+	}
+	return teamID != s.systemTeamID && roleRank[role] >= roleRank[min]
+}
 
 // GET /api/v1/services/{id}/terminal?instance=<container>&cols=&rows= (WebSocket)
 func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
@@ -45,6 +94,13 @@ func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "no running instance")
 		return
 	}
+	me := currentUser(r)
+	if !s.terms.take(me.ID) {
+		writeError(w, 429, "too many terminals are open; close one first")
+		return
+	}
+	defer s.terms.release(me.ID)
+	cred, _ := r.Context().Value(sessionKey).(credential)
 	cols, _ := strconv.Atoi(q.Get("cols"))
 	rows, _ := strconv.Atoi(q.Get("rows"))
 	// Accept checks that the Origin is this host, so another site cannot open a
@@ -56,9 +112,15 @@ func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
 	ws.SetReadLimit(1 << 20)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), termMaxDuration)
 	defer cancel()
+	// A browser that stops reading must not keep output in memory here.
+	write := func(typ websocket.MessageType, data []byte) error {
+		wctx, cancel := context.WithTimeout(ctx, termWriteTimeout)
+		defer cancel()
+		return ws.Write(wctx, typ, data)
+	}
 	fail := func(msg string) {
 		b, _ := json.Marshal(map[string]string{"error": msg})
-		_ = ws.Write(ctx, websocket.MessageText, b)
+		_ = write(websocket.MessageText, b)
 		_ = ws.Close(websocket.StatusNormalClosure, "")
 	}
 
@@ -82,7 +144,7 @@ func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer exitSub.Unsubscribe()
-	_ = outSub.SetPendingLimits(-1, 64<<20)
+	_ = outSub.SetPendingLimits(-1, 16<<20)
 
 	var rep proto.GenericReply
 	err = s.requestAgent(ctx, node, proto.CmdTermOpen, proto.TermOpenRequest{SessionID: sid, ContainerID: target.ContainerID, Cols: cols, Rows: rows}, &rep, 30*time.Second)
@@ -128,18 +190,24 @@ func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case m := <-out:
-			if err := ws.Write(ctx, websocket.MessageBinary, m.Data); err != nil {
+			if err := write(websocket.MessageBinary, m.Data); err != nil {
 				return
 			}
 		case m := <-exit:
 			// Drain what was sent before the exit notice.
 			for len(out) > 0 {
-				_ = ws.Write(ctx, websocket.MessageBinary, (<-out).Data)
+				if write(websocket.MessageBinary, (<-out).Data) != nil {
+					return
+				}
 			}
-			_ = ws.Write(ctx, websocket.MessageText, m.Data)
+			_ = write(websocket.MessageText, m.Data)
 			_ = ws.Close(websocket.StatusNormalClosure, "")
 			return
 		case <-ping.C:
+			if !s.mayStill(ctx, cred, p.TeamID, "developer") {
+				fail("your access ended")
+				return
+			}
 			ctl(proto.TermCtl{Ping: true})
 		case <-readDone:
 			return

@@ -20,6 +20,8 @@ type Server struct {
 	BaseDomain      string   // PAAS_BASE_DOMAIN, generated app domains are <svc>-<project>.<base>
 	DashboardDomain string   // PAAS_DASHBOARD_DOMAIN, served by the proxy to the API
 	PublicURL       string   // PAAS_PUBLIC_URL, used in webhook URLs and links
+	AllowPlainHTTP  bool     // PAAS_ALLOW_PLAIN_HTTP, serve the dashboard over plain HTTP although PublicURL is https
+	SetupToken      string   // PAAS_SETUP_TOKEN, asked for the first account (default: generated, in <data dir>/setup-token)
 	ClusterToken    string   // PAAS_CLUSTER_TOKEN (optional; generated and stored otherwise)
 	AllowLocalGit   bool     // PAAS_ALLOW_LOCAL_GIT, allow file:// repos (dev / testing)
 	ImageRetention  int      // PAAS_IMAGE_RETENTION, deployments kept per service for rollback
@@ -139,6 +141,8 @@ func LoadServer() Server {
 		MasterKey:       env("PAAS_MASTER_KEY", ""),
 		BaseDomain:      base,
 		DashboardDomain: env("PAAS_DASHBOARD_DOMAIN", "paas."+base),
+		AllowPlainHTTP:  envBool("PAAS_ALLOW_PLAIN_HTTP", false),
+		SetupToken:      env("PAAS_SETUP_TOKEN", ""),
 		PublicURL:       strings.TrimRight(env("PAAS_PUBLIC_URL", "http://paas."+base), "/"),
 		ClusterToken:    env("PAAS_CLUSTER_TOKEN", ""),
 		MetricsToken:    env("PAAS_METRICS_TOKEN", ""),

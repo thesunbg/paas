@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -52,6 +53,14 @@ func (s *Server) routeTable(ctx context.Context) (*model.RouteTable, error) {
 	for i := range nodes {
 		nodeByID[nodes[i].ID] = &nodes[i]
 	}
+	peers := map[string]bool{}
+	for i := range nodes {
+		if addr := s.nodeMeshAddr(&nodes[i], 0); addr != "" && slices.Contains(nodes[i].Roles, "edge") {
+			host, _, _ := net.SplitHostPort(addr)
+			peers[host] = true
+		}
+	}
+	edgePeers.Store(&peers)
 	staticPaths := map[string]string{}
 	staticOrigins := map[string]string{}
 	for _, svc := range services {

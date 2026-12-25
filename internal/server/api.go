@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,12 +41,12 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	mux.HandleFunc("GET /api/v1/setup", s.handleSetupStatus)
 	mux.HandleFunc("POST /api/v1/cluster/enroll", s.handleEnroll)
-	mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
-	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
-	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	mux.HandleFunc("POST /api/v1/auth/register", ownPage(s.handleRegister))
+	mux.HandleFunc("POST /api/v1/auth/login", ownPage(s.handleLogin))
+	mux.HandleFunc("POST /api/v1/auth/logout", ownPage(s.handleLogout))
 	mux.HandleFunc("GET /api/v1/auth/github", s.handleGitHubLoginStart)
-	mux.HandleFunc("POST /api/v1/auth/github/2fa", s.handleGitHub2FA)
-	mux.HandleFunc("POST /api/v1/auth/2fa", s.handleGitHub2FA) // completes a GitHub or SSO sign-in with 2FA
+	mux.HandleFunc("POST /api/v1/auth/github/2fa", ownPage(s.handleGitHub2FA))
+	mux.HandleFunc("POST /api/v1/auth/2fa", ownPage(s.handleGitHub2FA)) // completes a GitHub or SSO sign-in with 2FA
 	mux.HandleFunc("GET /api/v1/auth/oidc/callback", s.handleOIDCCallback)
 	mux.HandleFunc("GET /api/v1/auth/oidc/{provider}", s.handleOIDCLoginStart)
 	mux.HandleFunc("POST /api/v1/webhooks/github/{id}", s.handleGitHubWebhook)
@@ -60,17 +61,17 @@ func (s *Server) routes() http.Handler {
 	h("GET /api/v1/me/ip", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"ip": clientAddr(r)})
 	})
-	h("GET /api/v1/me/github/link", s.handleGitHubLinkStart)
-	h("DELETE /api/v1/me/github", s.handleGitHubUnlink)
+	h("POST /api/v1/me/github/link", s.interactive(s.handleGitHubLinkStart))
+	h("DELETE /api/v1/me/github", s.interactive(s.handleGitHubUnlink))
 	h("GET /api/v1/me/oidc", s.handleMyOIDC)
-	h("GET /api/v1/me/oidc/{provider}/link", s.handleOIDCLinkStart)
-	h("DELETE /api/v1/me/oidc/{provider}", s.handleOIDCUnlink)
-	h("POST /api/v1/me/password", s.handleChangePassword)
-	h("POST /api/v1/me/2fa/setup", s.handle2FASetup)
-	h("POST /api/v1/me/2fa/enable", s.handle2FAEnable)
-	h("POST /api/v1/me/2fa/disable", s.handle2FADisable)
+	h("POST /api/v1/me/oidc/{provider}/link", s.interactive(s.handleOIDCLinkStart))
+	h("DELETE /api/v1/me/oidc/{provider}", s.interactive(s.handleOIDCUnlink))
+	h("POST /api/v1/me/password", s.interactive(s.handleChangePassword))
+	h("POST /api/v1/me/2fa/setup", s.interactive(s.handle2FASetup))
+	h("POST /api/v1/me/2fa/enable", s.interactive(s.handle2FAEnable))
+	h("POST /api/v1/me/2fa/disable", s.interactive(s.handle2FADisable))
 	h("GET /api/v1/tokens", s.handleListTokens)
-	h("POST /api/v1/tokens", s.handleCreateToken)
+	h("POST /api/v1/tokens", s.interactive(s.handleCreateToken))
 	h("DELETE /api/v1/tokens/{id}", s.handleDeleteToken)
 	h("GET /api/v1/overview", s.handleOverview)
 
@@ -356,9 +357,7 @@ func decode(r *http.Request, v any) error {
 func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := ""
-		if c, err := r.Cookie(sessionCookie); err == nil {
-			tok = c.Value
-		}
+		tok = sessionFromCookie(r)
 		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 			tok = strings.TrimPrefix(h, "Bearer ")
 		}
@@ -369,14 +368,15 @@ func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
-		var user *store.User
-		var err error
-		sessionHash := ""
-		if strings.HasPrefix(tok, "paas_") {
-			user, err = s.store.UserByAPIToken(r.Context(), util.HashToken(tok))
-		} else {
-			sessionHash = util.HashToken(tok)
-			user, err = s.store.UserBySession(r.Context(), sessionHash)
+		cred := credential{hash: util.HashToken(tok), apiToken: strings.HasPrefix(tok, "paas_")}
+		user, err := s.credentialUser(r.Context(), cred)
+		if err == nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			// The sender decides how long the body takes: read it now, then look again,
+			// so that nothing is done with a credential revoked in between.
+			if !bufferBody(w, r) {
+				return
+			}
+			user, err = s.credentialUser(r.Context(), cred)
 		}
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "invalid or expired credentials")
@@ -387,8 +387,114 @@ func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		ctx := context.WithValue(r.Context(), userKey, user)
-		next(w, r.WithContext(context.WithValue(ctx, sessionKey, sessionHash)))
+		next(w, r.WithContext(context.WithValue(ctx, sessionKey, cred)))
 	}
+}
+
+// credential is what authenticated a request.
+type credential struct {
+	hash     string
+	apiToken bool
+}
+
+func (s *Server) credentialUser(ctx context.Context, c credential) (*store.User, error) {
+	if c.apiToken {
+		return s.store.UserByAPIToken(ctx, c.hash)
+	}
+	return s.store.UserBySession(ctx, c.hash)
+}
+
+const (
+	maxBufferedBody = 1 << 20 // as decode
+	bodyTimeout     = 30 * time.Second
+)
+
+// bufferBody reads the request body; false when it answered the request.
+func bufferBody(w http.ResponseWriter, r *http.Request) bool {
+	if r.Body == nil || r.Body == http.NoBody {
+		return true
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(bodyTimeout))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBufferedBody+1))
+	_ = rc.SetReadDeadline(time.Time{})
+	if err != nil {
+		writeError(w, http.StatusRequestTimeout, "the request body did not arrive")
+		return false
+	}
+	if len(body) > maxBufferedBody {
+		writeError(w, http.StatusRequestEntityTooLarge, "request too large")
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return true
+}
+
+// interactive refuses API tokens: they must not create credentials that outlive them.
+func (s *Server) interactive(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if currentSessionHash(r) == "" {
+			writeError(w, http.StatusForbidden, "this needs a signed-in session, not an API token")
+			return
+		}
+		next(w, r)
+	}
+}
+
+// ownPage refuses requests that another site makes with a visitor's browser.
+func ownPage(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !sameOrigin(r) || r.Header.Get("Sec-Fetch-Site") == "same-site" {
+			writeError(w, http.StatusForbidden, "cross-origin request rejected")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func sessionCookieName(r *http.Request) string {
+	if isHTTPS(r) {
+		return "__Host-" + sessionCookie // no other host of the domain can set it
+	}
+	return sessionCookie
+}
+
+// sessionFromCookie is the session token of the request's cookie; none when there are
+// several, since only one can be ours.
+func sessionFromCookie(r *http.Request) string {
+	tok := ""
+	for _, c := range r.Cookies() {
+		if c.Name != sessionCookieName(r) {
+			continue
+		}
+		if tok != "" {
+			return ""
+		}
+		tok = c.Value
+	}
+	return tok
+}
+
+// secureTransport sends plain HTTP visitors of an installation with HTTPS to its
+// https address: passwords and tokens must not cross the network in clear text.
+// PAAS_ALLOW_PLAIN_HTTP=true turns it off.
+func (s *Server) secureTransport(next http.Handler) http.Handler {
+	if !strings.HasPrefix(s.cfg.PublicURL, "https://") || s.cfg.AllowPlainHTTP {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Behind the edge proxy or a TLS load balancer; public files; signed webhooks; metrics scrapes.
+		if isHTTPS(r) || trustedPeer(r) || r.URL.Path == "/healthz" || r.URL.Path == "/metrics" || r.URL.Path == "/install.sh" ||
+			strings.HasPrefix(r.URL.Path, "/download/") || strings.HasPrefix(r.URL.Path, "/api/v1/webhooks/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Method == http.MethodGet && !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/mcp" {
+			http.Redirect(w, r, s.cfg.PublicURL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+			return
+		}
+		writeError(w, http.StatusForbidden, "use "+s.cfg.PublicURL+": this address is not encrypted")
+	})
 }
 
 // sameOrigin protects cookie-authenticated mutations against CSRF.
@@ -408,8 +514,11 @@ func currentUser(r *http.Request) *store.User {
 
 // currentSessionHash is the authenticating session's token hash, empty for API tokens.
 func currentSessionHash(r *http.Request) string {
-	h, _ := r.Context().Value(sessionKey).(string)
-	return h
+	c, _ := r.Context().Value(sessionKey).(credential)
+	if c.apiToken {
+		return ""
+	}
+	return c.hash
 }
 
 var errForbidden = errors.New("forbidden")

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net/http"
 	"net/mail"
 	"strings"
@@ -115,14 +116,17 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	name, admin := u.Name, u.IsAdmin
+	var name *string
 	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
-		name = strings.TrimSpace(*in.Name)
+		n := strings.TrimSpace(*in.Name)
+		name = &n
 	}
-	if in.IsAdmin != nil {
-		admin = *in.IsAdmin
+	err = s.store.UpdateUser(r.Context(), u.ID, name, in.IsAdmin, me.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, 403, "administrator only")
+		return
 	}
-	if err := s.store.UpdateUser(r.Context(), u.ID, name, admin); err != nil {
+	if err != nil {
 		writeError(w, 500, err.Error())
 		return
 	}
@@ -145,6 +149,13 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		if err := s.store.UpdatePassword(r.Context(), u.ID, string(hash)); err != nil {
 			writeError(w, 500, err.Error())
 			return
+		}
+		// A reset takes the account back: other ways in go too. The holder links them again.
+		if u.ID != me.ID {
+			if err := s.store.UnlinkIdentities(r.Context(), u.ID); err != nil {
+				writeError(w, 500, err.Error())
+				return
+			}
 		}
 	}
 	if in.Disable2FA {

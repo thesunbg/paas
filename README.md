@@ -160,7 +160,7 @@ paas install --ssh root@203.0.113.10 --domain apps.example.com --email you@examp
 
 It authenticates with your SSH agent by default (`--identity ~/.ssh/key` or `--password` otherwise; a non-root user needs sudo). The host key is accepted when `~/.ssh/known_hosts` lists it, when it matches `--fingerprint SHA256:...`, or when you confirm it interactively (`--yes` trusts it on first use); a key that differs from known_hosts is refused. `--installer-url` runs another install.sh, and flags after `--` are passed to it.
 
-Use `--https` instead of `--email` for automatic HTTPS without an email. Point DNS for `*.apps.example.com` and `paas.apps.example.com` at the server. Changing `--domain` later and re-running the script moves the generated app domains and the GitHub App webhook to the new domain. Then open `https://paas.apps.example.com` and create the administrator account: a setup wizard follows and checks DNS, HTTPS, ports, Git, off-site backups, notifications and a first deploy, with a how-to for each (re-open it from *Settings → System → Setup checklist*). Over SSH, `paas doctor` prints the same checklist. The script installs:
+Use `--https` instead of `--email` for automatic HTTPS without an email. Point DNS for `*.apps.example.com` and `paas.apps.example.com` at the server. Changing `--domain` later and re-running the script moves the generated app domains and the GitHub App webhook to the new domain. Then open `https://paas.apps.example.com` and create the administrator account with the setup token that the script printed (also in `/var/lib/paas/setup-token`): a setup wizard follows and checks DNS, HTTPS, ports, Git, off-site backups, notifications and a first deploy, with a how-to for each (re-open it from *Settings → System → Setup checklist*). Over SSH, `paas doctor` prints the same checklist. The script installs:
 - containerd 2, crun, runc, the CNI plugins and BuildKit;
 - PostgreSQL for the control-plane state;
 - on build nodes, a firewall around BuildKit itself, so that a Dockerfile (`ADD http://…`) cannot fetch from private addresses. It needs Linux 5.13 and cgroup v2 (Ubuntu 22.04, Debian 12); on older systems builds work without it and `paasd` logs an error at start;
@@ -263,6 +263,9 @@ Batches (one template for a whole class) start their copies two at a time and pu
 | `PAAS_BASE_DOMAIN` | `localhost` | apps get `<service>-<project>.<base>` |
 | `PAAS_DASHBOARD_DOMAIN` | `paas.<base>` | dashboard hostname on the edge proxy |
 | `PAAS_PUBLIC_URL` | `http://paas.<base>` | used in webhook URLs and links |
+| `PAAS_ALLOW_PLAIN_HTTP` | `false` | with an https public URL, still serve the dashboard and API over plain HTTP on `PAAS_HTTP_ADDR` to other machines |
+| `PAAS_SETUP_TOKEN` | generated | asked when the first account is created; a generated one is in `<data dir>/setup-token` |
+| `PAAS_CONTAINER_DISK_MB` | `20480` | most a container may write outside its volumes before it is replaced; `0` turns it off (node setting) |
 | `PAAS_ACME_EMAIL` | | enables automatic HTTPS |
 | `PAAS_DATA_DIR` | `/var/lib/paas` | volumes, builds, backups, keys |
 | `PAAS_HTTP_ADDR` / `PAAS_NATS_ADDR` | `:8080` / `0.0.0.0:4222` | API and cluster bus |
@@ -282,6 +285,10 @@ Batches (one template for a whole class) start their copies two at a time and pu
 | `PAAS_UPDATE_CHECK` | `true` | `false` stops the 6-hourly check for new releases |
 | `PAAS_UPDATE_ALLOW_UNVERIFIED` | `false` | **unsafe**: install release binaries that have no published SHA-256 checksum |
 | `PAAS_SERVER_NAME`, `PAAS_NATS_CLUSTER_ADDR`, `PAAS_NATS_ROUTES`, `PAAS_NATS_ADVERTISE`, `PAAS_MASTER_KEY`, `PAAS_CLUSTER_TOKEN` | | high availability (see above) |
+
+Container images are pulled from public addresses only. For a registry on a private network, create `/etc/containerd/certs.d/<host>/hosts.toml` on every node ([containerd's format](https://github.com/containerd/containerd/blob/main/docs/hosts.md)); it may be as short as `server = "https://<host>"`.
+
+The CLI sends credentials only over https or to the machine itself; `PAAS_INSECURE_HTTP=1` allows plain HTTP to a server on a network you trust.
 
 ## Development
 

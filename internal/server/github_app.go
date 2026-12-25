@@ -68,10 +68,12 @@ func (s *Server) githubApp(ctx context.Context) (*github.Client, error) {
 
 // OAuth-style state carried through GitHub redirects, signed with a server key.
 type ghState struct {
-	Kind   string `json:"k"` // manifest | install
-	UserID string `json:"u"`
-	TeamID string `json:"t,omitempty"`
-	Return string `json:"r,omitempty"`
+	Method     string `json:"m,omitempty"` // 2fa: how the holder signed in, see store.SignIn
+	ProviderID string `json:"p,omitempty"`
+	Kind       string `json:"k"` // manifest | install
+	UserID     string `json:"u"`
+	TeamID     string `json:"t,omitempty"`
+	Return     string `json:"r,omitempty"`
 	// Browser is the hash of the ghBrowserCookie of the browser that started the flow.
 	Browser string `json:"b,omitempty"`
 	Exp     int64  `json:"e"`
@@ -182,11 +184,11 @@ var errOtherBrowser = errors.New("this was not started in this browser or expire
 
 // sessionUser is the user of the dashboard session cookie, for routes GitHub redirects to.
 func (s *Server) sessionUser(r *http.Request) *store.User {
-	c, err := r.Cookie(sessionCookie)
-	if err != nil {
+	tok := sessionFromCookie(r)
+	if tok == "" {
 		return nil
 	}
-	u, err := s.store.UserBySession(r.Context(), util.HashToken(c.Value))
+	u, err := s.store.UserBySession(r.Context(), util.HashToken(tok))
 	if err != nil {
 		return nil
 	}

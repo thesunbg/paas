@@ -14,6 +14,7 @@
   let password = $state('');
   let confirmPw = $state('');
   let name = $state('');
+  let setupToken = $state('');
   let busy = $state(false);
   let needCode = $state(false);
   let code = $state('');
@@ -46,7 +47,7 @@
     busy = true;
     try {
       if (ghPending) await api.login2FA(ghPending, code.trim());
-      else if (mode === 'register') await api.register(email.trim(), password, name.trim());
+      else if (mode === 'register') await api.register(email.trim(), password, name.trim(), isSetup ? setupToken.trim() : undefined);
       else await api.login(email.trim(), password, needCode ? code.trim() : undefined);
       if (wantsSignup) history.replaceState(null, '', '#/');
       await onauthed();
@@ -95,6 +96,13 @@
     {/if}
 
     <form class="stack card card-pad" onsubmit={submit}>
+      {#if isSetup}
+        <label class="field">
+          <span>{t('Setup token')}</span>
+          <input class="mono" bind:value={setupToken} required autocomplete="off" spellcheck="false" />
+          <span class="hint">{t('Printed at the end of the installation, and stored on the server in /var/lib/paas/setup-token.')}</span>
+        </label>
+      {/if}
       {#if mode === 'register'}
         <label class="field">
           <span>{t('Name')}</span>

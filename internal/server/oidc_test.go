@@ -111,18 +111,31 @@ type oidcCase struct {
 	state    string                 // replaces the state in the callback
 	callback func(q url.Values)     // changes the callback query
 	start    string                 // start path (default: the login start)
-	token    string                 // bearer token for the start request
+	token    string                 // session that starts a link
+	session  string                 // another session in the browser that finishes it
 }
 
 // run goes through start → (provider) → callback and returns the callback's response.
 func (f *fakeIdP) run(t *testing.T, h http.Handler, slug, sub, email string, tc oidcCase) *httptest.ResponseRecorder {
 	t.Helper()
 	start := firstNonEmpty(tc.start, "/api/v1/auth/oidc/"+slug)
-	w := do(t, h, "GET", start, tc.token, nil)
-	if w.Code != http.StatusFound {
-		t.Fatalf("start = %d %s", w.Code, w.Body)
+	var w *httptest.ResponseRecorder
+	var loc *url.URL
+	if tc.token != "" { // linking: the page asks for the address to go to
+		w = do(t, h, "POST", start, tc.token, nil)
+		var out struct{ URL string }
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		if w.Code != 200 || out.URL == "" {
+			t.Fatalf("link start = %d %s", w.Code, w.Body)
+		}
+		loc, _ = url.Parse(out.URL)
+	} else {
+		w = do(t, h, "GET", start, "", nil)
+		if w.Code != http.StatusFound {
+			t.Fatalf("start = %d %s", w.Code, w.Body)
+		}
+		loc, _ = url.Parse(w.Header().Get("Location"))
 	}
-	loc, _ := url.Parse(w.Header().Get("Location"))
 	if !strings.HasPrefix(loc.String(), f.srv.URL+"/auth") {
 		t.Fatalf("start redirected to %s", loc)
 	}
@@ -156,6 +169,9 @@ func (f *fakeIdP) run(t *testing.T, h http.Handler, slug, sub, email string, tc 
 		cookie = tc.cookie
 	}
 	r.AddCookie(&http.Cookie{Name: oidcStateCookie, Value: cookie})
+	if s := firstNonEmpty(tc.session, tc.token); s != "" {
+		r.AddCookie(&http.Cookie{Name: sessionCookie, Value: s})
+	}
 	cw := httptest.NewRecorder()
 	h.ServeHTTP(cw, r)
 	return cw
@@ -467,7 +483,7 @@ func TestOIDCProviderAdmin(t *testing.T) {
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &out)
 	p := out.Provider
-	if p.Slug != "keycloak" || p.AllowedDomains[0] != "corp.test" || p.Scopes[0] != "openid" || !p.SkipTOTP {
+	if p.Slug != "keycloak" || p.AllowedDomains[0] != "corp.test" || p.Scopes[0] != "openid" || p.SkipTOTP {
 		t.Fatalf("provider = %+v", p)
 	}
 	stored, _ := s.store.OIDCProviderByID(context.Background(), p.ID)

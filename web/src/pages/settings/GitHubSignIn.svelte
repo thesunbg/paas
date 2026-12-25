@@ -26,6 +26,14 @@
     }
   });
 
+  async function link() {
+    try {
+      location.href = (await api.linkMyGitHub()).url;
+    } catch (e) {
+      toast.error(errorMessage(e));
+    }
+  }
+
   async function unlink() {
     if (!(await confirmDialog({ title: t('Disconnect GitHub'), message: t('Stop signing in as {login} on GitHub? Make sure you know your password first.', { login }), confirmLabel: t('Disconnect'), danger: true }))) return;
     try {
@@ -50,7 +58,7 @@
         <div><button class="sm danger" onclick={unlink}>{t('Disconnect')}</button></div>
       {:else}
         <p class="muted">{t('Connect your GitHub account to sign in without a password.')}</p>
-        <div><a class="btn primary" href="/api/v1/me/github/link">{t('Connect GitHub')}</a></div>
+        <div><button class="primary" onclick={link}>{t('Connect GitHub')}</button></div>
       {/if}
     </div>
   </div>
