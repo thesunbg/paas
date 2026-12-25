@@ -482,3 +482,9 @@ func upLoopback(nsPath string) error {
 	}
 	return h.LinkSetUp(lo)
 }
+
+// InCluster reports whether ip belongs to the containers or the mesh of the cluster.
+func InCluster(base [2]int, ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && int(v4[0]) == base[0] && int(v4[1]) > base[1] && int(v4[1]) <= base[1]+MaxNodes(base)
+}

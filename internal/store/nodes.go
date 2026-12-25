@@ -380,14 +380,18 @@ func (s *Store) ApplyContainerStatus(ctx context.Context, nodeID string, c proto
 	return err
 }
 
-// NodeCommitted sums resource requests of live instances per node.
+// NodeCommitted sums resource requests of live instances and running jobs per node.
 func (s *Store) NodeCommitted(ctx context.Context) (map[string][2]int, error) {
 	return nodeCommitted(ctx, s.q(ctx))
 }
 
 func nodeCommitted(ctx context.Context, q Querier) (map[string][2]int, error) {
-	rows, err := q.Query(ctx, `SELECT node_id, COALESCE(sum(memory_request_mb),0), COALESCE(sum(cpu_request_millis),0)
-		FROM instances WHERE status IN ('starting','running') GROUP BY node_id`)
+	rows, err := q.Query(ctx, `SELECT node_id, COALESCE(sum(mem),0), COALESCE(sum(cpu),0) FROM (
+		SELECT node_id, memory_request_mb mem, cpu_request_millis cpu FROM instances WHERE status IN ('starting','running')
+		UNION ALL
+		SELECT j.node_id, (sv.spec->'resources'->>'memory_request_mb')::int, (sv.spec->'resources'->>'cpu_request_millis')::int
+		FROM job_runs j JOIN services sv ON sv.id=j.service_id
+		WHERE j.status='running' AND j.node_id IS NOT NULL AND j.started_at > now() - interval '1 day') x GROUP BY node_id`)
 	if err != nil {
 		return nil, err
 	}

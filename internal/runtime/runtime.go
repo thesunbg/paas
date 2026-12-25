@@ -1135,8 +1135,9 @@ func (r *Runtime) Snapshot() map[string]struct {
 	return out
 }
 
-// GCImages removes images with the given prefix that are not in keep and not used by containers.
-func (r *Runtime) GCImages(ctx context.Context, prefix string, keep []string) (int, error) {
+// GCImages removes images with the given prefix, and with pinned those referenced by digest,
+// that are not in keep and not used by containers.
+func (r *Runtime) GCImages(ctx context.Context, prefix string, keep []string, pinned bool) (int, error) {
 	cctx := r.ctx(ctx)
 	keepSet := map[string]bool{}
 	for _, k := range keep {
@@ -1153,7 +1154,7 @@ func (r *Runtime) GCImages(ctx context.Context, prefix string, keep []string) (i
 	}
 	removed := 0
 	for _, img := range imgs {
-		if !strings.HasPrefix(img.Name, prefix) || keepSet[img.Name] {
+		if !strings.HasPrefix(img.Name, prefix) && !(pinned && strings.Contains(img.Name, "@sha256:")) || keepSet[img.Name] {
 			continue
 		}
 		if err := r.client.ImageService().Delete(cctx, img.Name, images.SynchronousDelete()); err == nil {

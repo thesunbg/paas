@@ -202,7 +202,7 @@ Usage:
   paas rollback <service> [deployment-id]
   paas diagnose <service|deployment-id> [--refresh]  Explain a failed deployment with the configured AI model
   paas exec <service> -- <command>
-  paas domains <service> [add|rm <hostname>]
+  paas domains <service> [add|verify|rm <hostname>]
   paas webhook <service>               Push-to-deploy webhook URL and secret for the service's git host
   paas git-credentials [ls]            Team tokens for GitLab, Gitea/Forgejo, Bitbucket, GitHub
   paas git-credentials add <gitlab|gitea|bitbucket|github> [--host H] [--username U] [--token T] [--name N]
@@ -1234,7 +1234,7 @@ func cmdExec(args []string) error {
 
 func cmdDomains(args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: paas domains <service> [add|rm <hostname>]")
+		return errors.New("usage: paas domains <service> [add|verify|rm <hostname>]")
 	}
 	s, _, err := findService(args[0])
 	if err != nil {
@@ -1244,6 +1244,9 @@ func cmdDomains(args []string) error {
 		ID          string `json:"id"`
 		Hostname    string `json:"hostname"`
 		IsGenerated bool   `json:"is_generated"`
+		Verified    bool   `json:"verified"`
+		TXTName     string `json:"txt_name"`
+		TXTValue    string `json:"txt_value"`
 	}
 	if len(args) == 3 && args[1] == "add" {
 		var d domain
@@ -1251,14 +1254,20 @@ func cmdDomains(args []string) error {
 			return err
 		}
 		fmt.Printf("Added %s — point its DNS A record at your edge node(s).\n", d.Hostname)
+		if !d.Verified {
+			fmt.Printf("Not served until you prove that it is yours: add the TXT record\n  %s  %s\nthen run: paas domains %s verify %s\n", d.TXTName, d.TXTValue, args[0], d.Hostname)
+		}
 		return nil
 	}
 	var ds []domain
 	if err := call(http.MethodGet, "/services/"+s.ID+"/domains", nil, &ds); err != nil {
 		return err
 	}
-	if len(args) == 3 && args[1] == "rm" {
+	if len(args) == 3 && (args[1] == "rm" || args[1] == "verify") {
 		for _, d := range ds {
+			if d.Hostname == args[2] && args[1] == "verify" {
+				return call(http.MethodPost, "/services/"+s.ID+"/domains/"+d.ID+"/verify", nil, nil)
+			}
 			if d.Hostname == args[2] {
 				return call(http.MethodDelete, "/services/"+s.ID+"/domains/"+d.ID, nil, nil)
 			}
@@ -1269,6 +1278,9 @@ func cmdDomains(args []string) error {
 		suffix := ""
 		if d.IsGenerated {
 			suffix = " (generated)"
+		}
+		if !d.Verified {
+			suffix = " (unverified: TXT " + d.TXTName + " " + d.TXTValue + ")"
 		}
 		fmt.Println(d.Hostname + suffix)
 	}

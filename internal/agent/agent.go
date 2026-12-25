@@ -484,7 +484,7 @@ func (a *Agent) handleLogs(ctx context.Context, req *proto.LogsRequest) *proto.L
 }
 
 func (a *Agent) handleImageGC(ctx context.Context, req *proto.ImageGCRequest) *proto.GenericReply {
-	n, err := a.rt.GCImages(ctx, req.Prefix, req.Keep)
+	n, err := a.rt.GCImages(ctx, req.Prefix, req.Keep, req.Pinned)
 	if err != nil {
 		return &proto.GenericReply{Error: err.Error()}
 	}

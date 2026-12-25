@@ -171,9 +171,9 @@ var apps2 = []Template{
 	},
 	{
 		ID: "kanboard", Title: "Kanboard", Category: "Productivity", Website: "https://kanboard.org",
-		Description: "Minimalist Kanban project management. Sign in with admin / admin and change the password.",
+		Description: "Minimalist Kanban project management. Sign in with admin / admin and change the password as soon as it is published.",
 		Services: []Service{{
-			Name: "kanboard", Image: "docker.io/kanboard/kanboard:latest", Type: "web", Port: 80, Size: "micro",
+			Name: "kanboard", Image: "docker.io/kanboard/kanboard:latest", Type: "web", Port: 80, Size: "micro", SetupFirst: true,
 			Volumes: []model.Volume{vol("data", "/var/www/app/data"), vol("plugins", "/var/www/app/plugins")},
 		}},
 	},
@@ -233,10 +233,10 @@ var apps2 = []Template{
 	},
 	{
 		ID: "bookstack", Title: "BookStack", Category: "Notes", Website: "https://www.bookstackapp.com",
-		Description: "Wiki organised as shelves, books and pages. Sign in with admin@admin.com / password and change it.",
+		Description: "Wiki organised as shelves, books and pages. Sign in with admin@admin.com / password and change it as soon as it is published.",
 		Databases:   []Database{{Name: "bookstack", Engine: "mariadb"}},
 		Services: []Service{{
-			Name: "bookstack", Image: "lscr.io/linuxserver/bookstack:latest", Type: "web", Port: 80, Size: "small",
+			Name: "bookstack", Image: "lscr.io/linuxserver/bookstack:latest", Type: "web", Port: 80, Size: "small", SetupFirst: true,
 			Env: map[string]string{
 				"APP_URL": "${url}", "APP_KEY": "${random:32}", "DB_HOST": "${db.bookstack.host}", "DB_PORT": "${db.bookstack.port}",
 				"DB_DATABASE": "${db.bookstack.name}", "DB_USERNAME": "${db.bookstack.user}", "DB_PASSWORD": "${db.bookstack.password}",

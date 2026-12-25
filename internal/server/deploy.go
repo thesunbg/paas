@@ -50,20 +50,20 @@ func (s *Server) QueueDeployment(ctx context.Context, svc *store.Service, trigge
 }
 
 func (s *Server) deployWorker(ctx context.Context) {
-	sem := make(chan struct{}, 8) // concurrent deployments across services
+	sem := make(chan struct{}, store.DeploySlots) // concurrent deployments across services
 	t := time.NewTicker(3 * time.Second)
 	defer t.Stop()
 	for {
 		for {
+			sem <- struct{}{} // a claimed deployment counts as running: claim only what can start
 			d, err := s.store.ClaimQueuedDeployment(ctx)
-			if errors.Is(err, store.ErrNotFound) {
-				break
-			}
 			if err != nil {
-				slog.Error("claim deployment", "err", err)
+				<-sem
+				if !errors.Is(err, store.ErrNotFound) {
+					slog.Error("claim deployment", "err", err)
+				}
 				break
 			}
-			sem <- struct{}{}
 			go func(d *store.Deployment) {
 				defer func() { <-sem; kickDeploys() }()
 				s.runDeployment(ctx, d)
@@ -124,6 +124,10 @@ func (s *Server) runDeployment(ctx context.Context, d *store.Deployment) {
 		// Rollback / restart: reuse a previous artifact.
 		s.hub.Log(d.ID, "==> reusing build artifact "+firstNonEmpty(d.Image, d.StaticPath))
 		_ = s.store.UpdateDeploymentBuilt(ctx, d)
+		if err := s.checkReuse(ctx, svc, d); err != nil {
+			s.failDeployment(ctx, d, svc, err)
+			return
+		}
 	case svc.Source.Kind == "git":
 		if err := s.buildDeployment(ctx, svc, d); err != nil {
 			s.failDeployment(ctx, d, svc, err)
@@ -143,6 +147,10 @@ func (s *Server) runDeployment(ctx context.Context, d *store.Deployment) {
 		}
 		if img == "" {
 			s.failDeployment(ctx, d, svc, errors.New("no image configured"))
+			return
+		}
+		if err := s.checkSourceImage(img); err != nil { // configured before it was checked
+			s.failDeployment(ctx, d, svc, err)
 			return
 		}
 		d.Image = rt.NormalizeRef(img)
@@ -200,10 +208,11 @@ func (s *Server) runDeployment(ctx context.Context, d *store.Deployment) {
 	if d.StaticPath == "" && svc.Type != model.TypeCron {
 		s.restartDependents(ctx, svc, d.ID)
 	}
-	if doms, err := s.store.DomainsForService(ctx, svc.ID); err == nil {
-		for _, dom := range doms {
-			s.hub.Log(d.ID, "    "+s.urlFor(dom.Hostname))
-		}
+	for _, u := range s.servedURLs(ctx, svc.ID) {
+		s.hub.Log(d.ID, "    "+u)
+	}
+	if !s.published(ctx, svc.ID) {
+		s.hub.Log(d.ID, "==> not public yet: press Publish on the service's Domains tab, then finish the app's setup")
 	}
 	s.reportCommitStatus(ctx, svc, d, "success")
 	if d.Trigger != "system" {
@@ -270,6 +279,7 @@ func (s *Server) buildDeployment(ctx context.Context, svc *store.Service, d *sto
 		Repo: svc.Source.Repo, Branch: svc.Source.Branch, CommitSHA: d.CommitSHA, GitToken: auth.Token, GitUser: auth.User,
 		RootDir: svc.Source.RootDir, Dockerfile: svc.Source.Dockerfile, Build: svc.Build,
 		ImageName: build.ImageName(svc.ID, d.ID), BuildEnv: env, LogSubject: proto.DeployLogSubject(d.ID),
+		CommitOnBranch: d.Trigger == "webhook" || d.Trigger == "preview",
 	}
 	var rep proto.BuildReply
 	if err := s.requestAgent(ctx, node.ID, proto.CmdBuild, req, &rep, 50*time.Minute); err != nil {
@@ -564,6 +574,9 @@ func (s *Server) restartService(ctx context.Context, svc *store.Service, userID 
 func (s *Server) redeploy(ctx context.Context, svc *store.Service, from *store.Deployment, trigger string, userID *string) (*store.Deployment, error) {
 	if from.Image == "" && from.StaticPath == "" {
 		return nil, errors.New("that deployment has no build artifact")
+	}
+	if trigger == "rollback" && from.Status != model.DeployActive && from.Status != model.DeploySuperseded {
+		return nil, errors.New("that deployment never went live; deploy its commit again instead")
 	}
 	d, err := s.store.CreateDeployment(ctx, &store.Deployment{
 		ServiceID: svc.ID, Status: model.DeployQueued, Trigger: trigger, CommitSHA: from.CommitSHA,

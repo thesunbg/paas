@@ -80,8 +80,14 @@ func (s *Server) applyInput(svc *store.Service, in *serviceInput) error {
 			if src.Image == "" {
 				return errors.New("source.image required")
 			}
+			if err := s.checkSourceImage(src.Image); err != nil {
+				return err
+			}
 		default:
 			return errors.New("source.kind must be git or image")
+		}
+		if repoOrigin(src.Repo) != repoOrigin(svc.Source.Repo) {
+			svc.GitTokenEnc = "" // entered for the other host; in.GitToken below replaces it
 		}
 		svc.Source = src
 	}
@@ -227,6 +233,10 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, err.Error())
 			return
 		}
+		if err := s.hostnameFree(r.Context(), in.Domain); err != nil {
+			writeDomainError(w, err)
+			return
+		}
 	}
 	add := serviceUsage(svc.Type, svc.Spec)
 	add.Services = 1
@@ -256,18 +266,22 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 	for k, v := range in.Env {
 		_ = s.store.SetEnvVar(r.Context(), created.ID, k, s.box.MustEncrypt(v))
 	}
+	resp := map[string]any{"service": created}
 	if created.Type != model.TypeWorker && created.Type != model.TypeCron {
 		host := s.generatedDomain(created.Slug, p.Slug)
 		if _, err := s.store.AddDomain(r.Context(), created.ID, host, true); err != nil {
 			_, _ = s.store.AddDomain(r.Context(), created.ID, s.generatedDomain(created.Slug+"-"+util.RandomToken(2), p.Slug), true)
 		}
 		if in.Domain != "" {
-			_, _ = s.store.AddDomain(r.Context(), created.ID, in.Domain, false)
+			if d, err := s.addCustomDomain(r.Context(), created.ID, in.Domain, currentUser(r).IsAdmin, true); err != nil {
+				resp["domain_error"] = err.Error()
+			} else {
+				resp["domain"] = d
+			}
 		}
 	}
 	u := currentUser(r)
 	s.store.Audit(r.Context(), &u.ID, &p.TeamID, "service.create", created.Slug)
-	resp := map[string]any{"service": created}
 	if in.Deploy == nil || *in.Deploy {
 		d, err := s.QueueDeployment(r.Context(), created, "manual", "", "", &u.ID)
 		if err == nil {
@@ -275,6 +289,26 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 201, resp)
+}
+
+// hideServerSpec drops what holds the credentials of a database server from a service
+// shown to a role that may not see them.
+func hideServerSpec(svc *store.Service, role string) {
+	if svc.Type == model.TypeDatabase && roleRank[role] < roleRank["developer"] {
+		svc.Spec.Env, svc.Spec.Command = nil, nil
+	}
+}
+
+// servedURLs are the addresses a service answers on.
+func (s *Server) servedURLs(ctx context.Context, serviceID string) []string {
+	urls := []string{}
+	doms, _ := s.store.DomainsForService(ctx, serviceID)
+	for _, d := range doms {
+		if d.Served() {
+			urls = append(urls, s.urlFor(d.Hostname))
+		}
+	}
+	return urls
 }
 
 func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
@@ -327,8 +361,8 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 	if list, err := s.store.PreviewsOf(ctx, svc.ID); err == nil {
 		for _, pv := range list {
 			po := previewOut{Service: pv}
-			if doms, _ := s.store.DomainsForService(ctx, pv.ID); len(doms) > 0 {
-				po.URL = s.urlFor(doms[0].Hostname)
+			if urls := s.servedURLs(ctx, pv.ID); len(urls) > 0 {
+				po.URL = urls[0]
 			}
 			previews = append(previews, po)
 		}
@@ -345,15 +379,9 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 	webhookSecret := svc.WebhookSecret
 	if roleRank[role] < roleRank["developer"] {
 		webhookSecret = ""
-		if svc.Type == model.TypeDatabase {
-			// Database servers carry credentials in their spec.
-			svc.Spec.Env, svc.Spec.Command = nil, nil
-		}
 	}
-	urls := []string{}
-	for _, d := range domains {
-		urls = append(urls, s.urlFor(d.Hostname))
-	}
+	hideServerSpec(svc, role)
+	urls := s.servedURLs(ctx, svc.ID)
 	if domains == nil {
 		domains = []store.Domain{}
 	}
@@ -723,21 +751,25 @@ func (s *Server) handleAddDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host := strings.ToLower(strings.TrimSpace(in.Hostname))
-	if err := s.checkCustomDomain(r, host); err != nil {
-		writeError(w, 400, err.Error())
-		return
-	}
-	if err := s.checkQuota(r.Context(), p.TeamID, TeamUsage{Domains: 1}); err != nil {
-		writeLimitError(w, err)
-		return
-	}
-	d, err := s.store.AddDomain(r.Context(), svc.ID, host, false)
-	if err != nil {
-		if store.IsUniqueViolation(err) {
-			writeError(w, 409, "domain already in use")
+	published := s.published(r.Context(), svc.ID)
+	var d *store.Domain
+	var err error
+	if host == s.generatedDomain(svc.Slug, p.Slug) {
+		// The service's own platform hostname: private templates start without it.
+		d, err = s.store.CreateDomain(r.Context(), store.Domain{ServiceID: svc.ID, Hostname: host, IsGenerated: true, Verified: true, Published: published})
+	} else {
+		if err := s.checkCustomDomain(r, host); err != nil {
+			writeError(w, 400, err.Error())
 			return
 		}
-		writeError(w, 500, err.Error())
+		if err := s.checkQuota(r.Context(), p.TeamID, TeamUsage{Domains: 1}); err != nil {
+			writeLimitError(w, err)
+			return
+		}
+		d, err = s.addCustomDomain(r.Context(), svc.ID, host, currentUser(r).IsAdmin, published)
+	}
+	if err != nil {
+		writeDomainError(w, err)
 		return
 	}
 	s.publishRoutes(r.Context())
@@ -917,6 +949,10 @@ func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request) {
 	if d == nil {
 		return
 	}
+	if p, err := s.store.ProjectByID(r.Context(), svc.ProjectID); err == nil {
+		role, _ := s.teamRole(r, p.TeamID)
+		hideServerSpec(svc, role)
+	}
 	writeJSON(w, 200, map[string]any{"deployment": d, "service": svc})
 }
 
@@ -1033,6 +1069,10 @@ func (s *Server) handleRunJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	run, err := s.runJob(context.WithoutCancel(r.Context()), svc, "manual", false)
+	if errors.Is(err, store.ErrJobRunning) {
+		writeError(w, 409, err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, 400, err.Error())
 		return

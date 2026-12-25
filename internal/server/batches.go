@@ -103,7 +103,8 @@ func (in *batchInput) applyDefaults(tpl *templates.Template) {
 // installOptions is what each copy is installed with.
 func (in *batchInput) installOptions() installOptions {
 	_, sl := in.pacing()
-	return installOptions{Sleep: sl, SleepExplicit: in.Sleep != nil && *in.Sleep, Size: in.Size, QoS: in.QoS,
+	// Copies are handed out as links: they are public from the start.
+	return installOptions{Published: true, Sleep: sl, SleepExplicit: in.Sleep != nil && *in.Sleep, Size: in.Size, QoS: in.QoS,
 		Restricted: in.Restricted != nil && *in.Restricted}
 }
 
@@ -750,7 +751,7 @@ func (s *Server) loadBatch(ctx context.Context, id string, withItems bool) (*bat
 		return nil, err
 	}
 	rows, err := s.store.Q(ctx).Query(ctx, `SELECT i.idx, i.label, i.email, i.password_enc, i.project_id, i.service_id, i.error, COALESCE(sv.status,''),
-			COALESCE((SELECT d.hostname FROM domains d WHERE d.service_id=i.service_id ORDER BY d.is_generated, d.created_at LIMIT 1), '')
+			COALESCE((SELECT d.hostname FROM domains d WHERE d.service_id=i.service_id AND d.verified_at IS NOT NULL AND d.published ORDER BY d.is_generated, d.created_at LIMIT 1), '')
 		FROM batch_items i LEFT JOIN services sv ON sv.id=i.service_id WHERE i.batch_id=$1 ORDER BY i.idx`, id)
 	if err != nil {
 		return nil, err

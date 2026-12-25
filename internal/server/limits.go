@@ -48,6 +48,7 @@ func (s *Server) countTeam(ctx context.Context, teamID, what string) (int, error
 	q := map[string]string{
 		"projects":  `SELECT count(*) FROM projects WHERE team_id=$1`,
 		"services":  `SELECT count(*) FROM services sv JOIN projects p ON p.id=sv.project_id WHERE p.team_id=$1 AND sv.parent_id IS NULL AND sv.type <> 'database' AND COALESCE(sv.spec->>'role', '') = ''`,
+		"previews":  `SELECT count(*) FROM services sv JOIN projects p ON p.id=sv.project_id WHERE p.team_id=$1 AND sv.parent_id IS NOT NULL`,
 		"databases": `SELECT count(*) FROM databases d JOIN projects p ON p.id=d.project_id WHERE p.team_id=$1`,
 	}[what]
 	var n int
@@ -60,7 +61,51 @@ func (s *Server) checkCounts(r *http.Request, teamID string, projects, services,
 	if !limited(r) {
 		return nil
 	}
-	l := s.teamLimits(r.Context())
+	return s.checkTeamCounts(r.Context(), teamID, projects, services, dbs)
+}
+
+// teamLimited is limited for changes nobody requested in person (webhooks, builds):
+// teams owned by an administrator and the system team have no limits.
+func (s *Server) teamLimited(ctx context.Context, teamID string) (bool, error) {
+	var free bool
+	err := s.store.Q(ctx).QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM teams WHERE id=$1 AND is_system)
+		OR EXISTS (SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.team_id=$1 AND m.role='owner' AND u.is_admin)`, teamID).Scan(&free)
+	return !free, err
+}
+
+// maxPreviewsPerService bounds the previews of a service whose team has no preview quota.
+const maxPreviewsPerService = 10
+
+// checkPreviews verifies that a service can get one more preview. A max_previews quota
+// replaces these defaults: at most maxPreviewsPerService, and for a limited team no more
+// previews than it may have services.
+func (s *Server) checkPreviews(ctx context.Context, teamID, parentID string) error {
+	if s.teamQuota(ctx, teamID).MaxPreviews > 0 {
+		return nil // checkQuota counts them
+	}
+	of, err := s.store.PreviewsOf(ctx, parentID)
+	if err != nil {
+		return err
+	}
+	if len(of) >= maxPreviewsPerService {
+		return quotaError{fmt.Sprintf("a service can have at most %d preview deployments; close a pull request or ask an administrator for a preview quota", maxPreviewsPerService)}
+	}
+	l := s.teamLimits(ctx)
+	if limited, err := s.teamLimited(ctx, teamID); err != nil || !limited || l.MaxServices == 0 {
+		return err
+	}
+	n, err := s.countTeam(ctx, teamID, "previews")
+	if err != nil {
+		return err
+	}
+	if n >= l.MaxServices {
+		return quotaError{fmt.Sprintf("your team can have at most %d preview deployments; ask an administrator for more", l.MaxServices)}
+	}
+	return nil
+}
+
+func (s *Server) checkTeamCounts(ctx context.Context, teamID string, projects, services, dbs int) error {
+	l := s.teamLimits(ctx)
 	for _, c := range []struct {
 		what  string
 		add   int
@@ -69,7 +114,7 @@ func (s *Server) checkCounts(r *http.Request, teamID string, projects, services,
 		if c.add == 0 || c.limit == 0 {
 			continue
 		}
-		n, err := s.countTeam(r.Context(), teamID, c.what)
+		n, err := s.countTeam(ctx, teamID, c.what)
 		if err != nil {
 			return err
 		}

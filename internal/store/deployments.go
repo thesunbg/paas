@@ -63,15 +63,26 @@ func (s *Store) DeploymentsForService(ctx context.Context, serviceID string, lim
 	})
 }
 
+// DeploySlots is how many deployments run at the same time; one team gets at most
+// teamDeploySlots of them, so that the others never wait for its builds alone.
+const (
+	DeploySlots     = 8
+	teamDeploySlots = DeploySlots / 2
+)
+
 // ClaimQueuedDeployment atomically picks the oldest queued deployment and marks it building.
-// Only one deployment per service is in flight at a time.
+// Only one deployment per service is in flight at a time, and teamDeploySlots per team (the
+// platform's own services are exempt: other deployments wait for them).
 func (s *Store) ClaimQueuedDeployment(ctx context.Context) (*Deployment, error) {
 	return scanDeployment(s.q(ctx).QueryRow(ctx, `UPDATE deployments SET status='building', started_at=now()
 		WHERE id = (
 			SELECT d.id FROM deployments d WHERE d.status='queued'
 			AND NOT EXISTS (SELECT 1 FROM deployments x WHERE x.service_id=d.service_id AND x.status IN ('building','deploying'))
+			AND (SELECT t.is_system OR (SELECT count(*) FROM deployments x JOIN services xs ON xs.id=x.service_id JOIN projects xp ON xp.id=xs.project_id
+					WHERE xp.team_id=t.id AND x.status IN ('building','deploying')) < $1
+				FROM services sv JOIN projects p ON p.id=sv.project_id JOIN teams t ON t.id=p.team_id WHERE sv.id=d.service_id)
 			ORDER BY d.created_at FOR UPDATE SKIP LOCKED LIMIT 1)
-		RETURNING `+deploymentCols))
+		RETURNING `+deploymentCols, teamDeploySlots))
 }
 
 // CancelOlderQueued cancels queued webhook deployments of a service created before the given one.

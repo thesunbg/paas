@@ -278,21 +278,23 @@ type GenericReply struct {
 }
 
 type BuildRequest struct {
-	DeploymentID string            `json:"deployment_id"`
-	ServiceID    string            `json:"service_id"`
-	ProjectID    string            `json:"project_id"`
-	ServiceType  string            `json:"service_type"`
-	Repo         string            `json:"repo"`
-	Branch       string            `json:"branch"`
-	CommitSHA    string            `json:"commit_sha,omitempty"`
-	GitToken     string            `json:"git_token,omitempty"`
-	GitUser      string            `json:"git_user,omitempty"` // HTTP basic user sent with GitToken (default x-access-token)
-	RootDir      string            `json:"root_dir,omitempty"`
-	Dockerfile   string            `json:"dockerfile,omitempty"`
-	Build        model.BuildConfig `json:"build"`
-	ImageName    string            `json:"image_name"`
-	BuildEnv     map[string]string `json:"build_env,omitempty"`
-	LogSubject   string            `json:"log_subject"`
+	DeploymentID string `json:"deployment_id"`
+	ServiceID    string `json:"service_id"`
+	ProjectID    string `json:"project_id"`
+	ServiceType  string `json:"service_type"`
+	Repo         string `json:"repo"`
+	Branch       string `json:"branch"`
+	CommitSHA    string `json:"commit_sha,omitempty"`
+	// CommitOnBranch: refuse a CommitSHA that is not on Branch (it came from a webhook).
+	CommitOnBranch bool              `json:"commit_on_branch,omitempty"`
+	GitToken       string            `json:"git_token,omitempty"`
+	GitUser        string            `json:"git_user,omitempty"` // HTTP basic user sent with GitToken (default x-access-token)
+	RootDir        string            `json:"root_dir,omitempty"`
+	Dockerfile     string            `json:"dockerfile,omitempty"`
+	Build          model.BuildConfig `json:"build"`
+	ImageName      string            `json:"image_name"`
+	BuildEnv       map[string]string `json:"build_env,omitempty"`
+	LogSubject     string            `json:"log_subject"`
 }
 
 type BuildReply struct {
@@ -341,6 +343,7 @@ type LogsReply struct {
 type ImageGCRequest struct {
 	Keep   []string `json:"keep"` // images still referenced
 	Prefix string   `json:"prefix"`
+	Pinned bool     `json:"pinned,omitempty"` // also those referenced by digest
 }
 
 type RemoveFilesRequest struct {
@@ -404,11 +407,13 @@ type ScanResult struct {
 	DBUpdatedAt    *time.Time `json:"db_updated_at,omitempty"`
 	ScannedAt      time.Time  `json:"scanned_at"`
 	OS             string     `json:"os,omitempty"` // e.g. "alpine 3.19.1"
-	Critical       int        `json:"critical"`
-	High           int        `json:"high"`
-	Medium         int        `json:"medium"`
-	Low            int        `json:"low"`
-	Unknown        int        `json:"unknown"`
+	// Digest is what the scanned reference resolved to (the index of a multi-platform image).
+	Digest   string `json:"digest,omitempty"`
+	Critical int    `json:"critical"`
+	High     int    `json:"high"`
+	Medium   int    `json:"medium"`
+	Low      int    `json:"low"`
+	Unknown  int    `json:"unknown"`
 	// Findings holds the most severe findings, at most MaxScanFindings.
 	Findings []ScanFinding `json:"findings"`
 }

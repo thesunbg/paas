@@ -510,6 +510,9 @@ func (s *Server) maintenanceLoop(ctx context.Context) {
 		if tick%10 == 2 {
 			s.backupWatchTick(ctx)
 		}
+		if tick%5 == 0 {
+			go s.domainTick(ctx)
+		}
 		s.volumeBackupTick(ctx)
 		if tick%3 == 0 {
 			s.staticFailoverTick(ctx)
@@ -538,7 +541,7 @@ func (s *Server) imageGC(ctx context.Context) {
 			continue
 		}
 		var rep proto.GenericReply
-		if err := s.requestAgent(ctx, n.ID, proto.CmdImageGC, proto.ImageGCRequest{Prefix: "paas.local/", Keep: keep}, &rep, 2*time.Minute); err != nil {
+		if err := s.requestAgent(ctx, n.ID, proto.CmdImageGC, proto.ImageGCRequest{Prefix: localRegistry + "/", Keep: keep, Pinned: true}, &rep, 2*time.Minute); err != nil {
 			slog.Warn("image gc", "node", n.Name, "err", err)
 		}
 	}

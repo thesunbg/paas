@@ -243,6 +243,11 @@ export interface Domain {
   service_id: string;
   hostname: string;
   is_generated: boolean;
+  // Served only when verified (DNS record) and published.
+  verified: boolean;
+  published: boolean;
+  txt_name?: string;
+  txt_value?: string;
   created_at: string;
 }
 
@@ -926,6 +931,7 @@ export interface TemplateService {
   size?: string;
   health_path?: string;
   inputs?: EnvInput[];
+  setup_first?: boolean;
 }
 
 export interface Template {
@@ -1597,6 +1603,9 @@ export const api = {
   domains: (id: string) => get<Domain[] | null>(`/services/${e(id)}/domains`),
   addDomain: (id: string, hostname: string) => post<Domain>(`/services/${e(id)}/domains`, { hostname }),
   deleteDomain: (id: string, domain: string) => del(`/services/${e(id)}/domains/${e(domain)}`),
+  verifyDomain: (id: string, domain: string) => post<Domain>(`/services/${e(id)}/domains/${e(domain)}/verify`),
+  publishService: (id: string) => post<Domain[]>(`/services/${e(id)}/publish`),
+  rotateWebhookSecret: (id: string) => post<{ secret: string }>(`/services/${e(id)}/webhook/rotate`),
   logs: (id: string, tail = 300) => get<InstanceLogs[]>(`/services/${e(id)}/logs?tail=${tail}`),
   exec: (id: string, command: string) => post<ExecResult>(`/services/${e(id)}/exec`, { command }),
   serviceLogStreamURL: (id: string) => `${BASE}/services/${e(id)}/logs/stream`,

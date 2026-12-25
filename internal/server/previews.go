@@ -109,6 +109,8 @@ func (s *Server) ensurePreview(ctx context.Context, parent *store.Service, ev pu
 	if existing, err := s.store.PreviewFor(ctx, parent.ID, ev.Number); err == nil {
 		fresh, err := s.store.UpdateService(ctx, existing.ID, func(f *store.Service) error {
 			f.Source.Repo, f.Source.Branch = repo, ev.PullRequest.Head.Ref
+			// The credentials go with the repository.
+			f.Source.InstallationID, f.GitTokenEnc = parent.Source.InstallationID, parent.GitTokenEnc
 			return nil
 		})
 		if err != nil {
@@ -137,6 +139,9 @@ func (s *Server) ensurePreview(ctx context.Context, parent *store.Service, ev pu
 	resources.Apply(&spec, size, model.QoSBestEffort)
 	add := serviceUsage(parent.Type, spec)
 	add.Previews = 1
+	if err := s.checkPreviews(ctx, proj.TeamID, parent.ID); err != nil {
+		return nil, false, err
+	}
 	if err := s.checkQuota(ctx, proj.TeamID, add); err != nil {
 		return nil, false, err
 	}
@@ -171,11 +176,7 @@ func (s *Server) commentPreview(parent, preview *store.Service, pr int) {
 	github := m != nil && (parent.GitTokenEnc != "" || parent.Source.InstallationID != 0)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	doms, _ := s.store.DomainsForService(ctx, preview.ID)
-	var urls []string
-	for _, d := range doms {
-		urls = append(urls, s.urlFor(d.Hostname))
-	}
+	urls := s.servedURLs(ctx, preview.ID)
 	body := fmt.Sprintf("🚀 Preview deployment for **%s**: %s\n\nIt updates on every push and is removed when this pull request is closed.", parent.Name, strings.Join(urls, ", "))
 	if !github {
 		err := s.providerPost(ctx, parent, func(provider string) (string, any, error) {

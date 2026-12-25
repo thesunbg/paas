@@ -68,27 +68,48 @@ func (s *Server) runJob(ctx context.Context, svc *store.Service, trigger string,
 	if err != nil {
 		return nil, err
 	}
-	nodes, err := s.store.Nodes(ctx)
-	if err != nil {
+	if busy, err := s.store.RunningJob(ctx, svc.ID); err != nil {
 		return nil, err
-	}
-	committed, _ := s.store.NodeCommitted(ctx)
-	node, err := scheduler.Pick(nodes, committed, scheduler.Request{Resources: svc.Spec.Resources, QoS: svc.Spec.QoS, RuntimeClass: svc.Spec.RuntimeClass})
-	if err != nil {
-		return nil, err
-	}
-	image, plain, err := s.imageFor(ctx, d, node, "")
-	if err != nil {
-		return nil, err
+	} else if busy {
+		return nil, store.ErrJobRunning
 	}
 	env, err := s.runtimeEnv(ctx, svc, proj)
 	if err != nil {
 		return nil, err
 	}
 	containerID := fmt.Sprintf("%s-job-%s", util.Slugify(svc.Slug), util.RandomToken(4))
-	run, err := s.store.CreateJobRun(ctx, svc.ID, node.ID, containerID, trigger)
-	if err != nil {
-		return nil, err
+	want := scheduler.Request{Resources: svc.Spec.Resources, QoS: svc.Spec.QoS, RuntimeClass: svc.Spec.RuntimeClass}
+	var node *store.Node
+	var run *store.JobRun
+	var image, plain string
+	for attempt := 1; ; attempt++ {
+		nodes, err := s.store.Nodes(ctx)
+		if err != nil {
+			return nil, err
+		}
+		committed, err := s.store.NodeCommitted(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if node, err = scheduler.Pick(nodes, committed, want); err != nil {
+			return nil, err
+		}
+		// Bringing the image to the node can take minutes: the run is recorded after it.
+		if image, plain, err = s.imageFor(ctx, d, node, ""); err != nil {
+			return nil, err
+		}
+		run, err = s.store.PlaceJobRun(ctx, svc.ID, containerID, trigger, func(nodes []store.Node, committed map[string][2]int) (*store.Node, error) {
+			here := want
+			here.PinnedNode = node.ID
+			return scheduler.Pick(nodes, committed, here)
+		})
+		if errors.Is(err, scheduler.ErrNoCapacity) && attempt < 3 {
+			continue // the node filled up meanwhile
+		}
+		if err != nil {
+			return nil, err
+		}
+		break
 	}
 	timeout := svc.Spec.JobTimeoutSec
 	if timeout <= 0 {

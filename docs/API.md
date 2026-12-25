@@ -84,6 +84,7 @@ Create body:
 |---|---|---|
 | GET | `/services/{id}` | `{service, project, domains, urls, instances, deployments, databases, webhook_url, webhook_secret, git_provider, internal_host, recommendation, tuning_env}`. `webhook_url` is the endpoint for the repository's provider |
 | GET | `/services/{id}/webhook` | developer+. `{provider, url, secret, urls: {github, gitlab, gitea, bitbucket}}` |
+| POST | `/services/{id}/webhook/rotate` | developer. Replaces the webhook secret (the old one stops working at once) → same answer as GET |
 | PATCH | `/services/{id}` | same fields as create (partial). Runtime changes trigger a rolling restart |
 | DELETE | `/services/{id}` | |
 | POST | `/services/{id}/deploy` | `{commit_sha?}` → deployment (202) |
@@ -98,7 +99,9 @@ Create body:
 | GET | `/services/{id}/deployments` | latest 50 |
 | GET/PUT | `/services/{id}/env` | GET → `{vars, linked}`. PUT `{vars: {K: V}, replace?: bool, restart?: bool}` |
 | DELETE | `/services/{id}/env/{key}` | |
-| GET/POST | `/services/{id}/domains` | `{hostname}` |
+| GET/POST | `/services/{id}/domains` | `{hostname}` → `{id, hostname, is_generated, verified, published, txt_name?, txt_value?}`. Only verified and published domains are served. A custom domain added by a non-administrator is unverified until its DNS holds the TXT record `txt_name` = `txt_value` (a token of the team); 409 when another service has the hostname verified. An unverified claim does not block others: the first to verify keeps the name |
+| POST | `/services/{id}/domains/{domainId}/verify` | developer. Looks the TXT record up now → the domain; 409 when it is not there (yet). The platform also looks by itself every 5 minutes during the first 7 days |
+| POST | `/services/{id}/publish` | developer. Starts serving a service installed from a template whose first visitor becomes the administrator (`setup_first`): its domains are reserved with `published: false` until then → the domains |
 | DELETE | `/services/{id}/domains/{domainId}` | |
 | GET | `/services/{id}/logs?tail=300` | `[{instance, lines: []}]` runtime logs |
 | GET | `/services/{id}/logs/stream` | Server-Sent Events, `event: log` |
@@ -114,7 +117,7 @@ Service `status`: `created`, `deploying`, `running`, `sleeping`, `stopped`, `fai
 | GET | `/deployments/{id}` | `{deployment, service}` |
 | GET | `/deployments/{id}/logs?after=<id>` | `[{id, ts, line}]` build + deploy log |
 | GET | `/deployments/{id}/logs/stream` | SSE: `event: log` lines, final `event: done` with the status |
-| POST | `/deployments/{id}/rollback` | redeploys that artifact |
+| POST | `/deployments/{id}/rollback` | redeploys that artifact. 400 for a deployment that never went live. Under the scan policy `block` the image needs a completed scan that the current policy accepts; it is scanned again when there is none |
 | POST | `/deployments/{id}/cancel` | queued only |
 | POST | `/deployments/{id}/diagnose` | developer+. `{refresh?}` → `{summary, likely_cause, suggested_fixes[], provider, model, created_at, cached}`: asks the configured AI provider to explain the failure from the redacted log tail, app output and error. Suggestions only. Cached per deployment (`refresh` asks again); 400 when no provider is set, 409 while the deployment runs, 429 over 30 per user per hour, 504 when the model times out |
 | GET | `/deployments/{id}/diagnosis` | `{enabled, diagnosis}`: whether AI diagnosis is configured and the cached answer (or `null`) |
@@ -212,7 +215,7 @@ Database `status`: `provisioning`, `ready`, `failed`, `upgrading`, `deleting`.
 
 ## Webhooks
 
-`POST /webhooks/github/{serviceId}` — configure it in GitHub (content type `application/json`, secret = the service `webhook_secret`, event `push`). Pushes to the service branch deploy automatically; `root_dir` limits deploys to changes under that folder.
+`POST /webhooks/github/{serviceId}` — configure it in GitHub (content type `application/json`, secret = the service `webhook_secret`, event `push`). Pushes to the service branch deploy automatically; `root_dir` limits deploys to changes under that folder. The pushed commit is only built when it is on that branch (within its last 1000 commits); `POST /services/{id}/deploy` with a `commit_sha` builds any commit.
 
 The same push and preview behaviour for other hosts, all with the service `webhook_secret`:
 
@@ -357,6 +360,7 @@ every change to the team, administrators' and bulk installs included.
 limits: the worst case, which also covers best-effort instances that reserve nothing),
 `max_cpu_millis` (sum of CPU requests), `max_disk_mb` (database storage quotas; twice with an HA
 standby; service volumes are unsized and not counted), `max_previews`, `max_domains` (custom domains).
+Without a `max_previews` quota a service has at most 10 previews, and a team that is not owned by an administrator at most as many as it may have services.
 A service counts its replicas (the autoscaling maximum when higher; one for a cron job, none for a
 static site); stopped and sleeping services keep counting.
 
@@ -406,7 +410,7 @@ receives pushes and pull requests through the app webhook (no per-repository web
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/services/{id}/run` | start a cron job now → job run (202) |
+| POST | `/services/{id}/run` | start a cron job now → job run (202); 409 while a run is in progress |
 | GET | `/services/{id}/runs` | `[{id, status: running|succeeded|failed, exit_code, output, trigger: schedule|manual, started_at, finished_at}]` |
 | GET | `/services/{id}/metrics?hours=6` | `{points: [{ts, instances, memory_mb, cpu_millis, requests, errors_5xx, net_rx_bytes, net_tx_bytes}], rps_5m, errors_5m, traffic}` (one point per minute; `net_*` = bytes received/sent by the containers during that minute). `traffic`: `{daily: [{day, rx_bytes, tx_bytes}], rx_30d, tx_30d, rx_today, tx_today, since?, tz}` (UTC days, kept 90 days) |
 | GET | `/nodes/{id}/metrics` | `[{ts, cpu_percent, memory_used_mb, memory_committed_mb, net_rx_bytes, net_tx_bytes}]` (24 h; traffic of the physical interfaces). `GET /nodes` also carries `usage.net_rx_bps`/`net_tx_bps` (now) and `traffic` (as above) per node |
@@ -415,7 +419,7 @@ receives pushes and pull requests through the app webhook (no per-repository web
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/templates` | `[{id, title, description, category, services, databases}]` |
-| POST | `/projects/{id}/templates/{templateId}` | `{domain?}` → `{services, databases}`; databases are provisioned first |
+| POST | `/projects/{id}/templates/{templateId}` | `{domain?}` → `{services, databases}`; databases are provisioned first. 400 when `domain` is taken. Services with `setup_first` start unpublished, see `/services/{id}/publish` |
 | POST | `/projects/{id}/compose` | `{compose: "<yaml>"}` → `{services, warnings}`. Image services only; named volumes kept; services reach each other by compose name |
 
 ### Notifications (per team)

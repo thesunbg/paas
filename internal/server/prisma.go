@@ -65,8 +65,13 @@ func (s *Server) provisionPrisma(ctx context.Context, svc *store.Service, d *sto
 		if err != nil {
 			return
 		}
+		in := CreateDatabaseInput{Name: svc.Slug + "-db", Engine: engine, Mode: mode, Size: "micro", Link: []string{svc.ID}, EnvName: envName}
+		if err := s.checkBuildDatabase(ctx, proj.TeamID, in); err != nil {
+			s.hub.Log(d.ID, "==> prisma: no database created: "+err.Error()+" (set "+envName+" yourself)")
+			return
+		}
 		s.hub.Log(d.ID, fmt.Sprintf("==> prisma (%s): creating a %s database for %s…", info.Provider, mode, envName))
-		db, err := s.createDatabase(ctx, proj, CreateDatabaseInput{Name: svc.Slug + "-db", Engine: engine, Mode: mode, Size: "micro", Link: []string{svc.ID}, EnvName: envName})
+		db, err := s.createDatabase(ctx, proj, in)
 		if err != nil {
 			s.hub.Log(d.ID, "==> prisma: could not create the database: "+err.Error()+" (set "+envName+" yourself)")
 			return
@@ -81,4 +86,19 @@ func (s *Server) provisionPrisma(ctx context.Context, svc *store.Service, d *sto
 		s.hub.Log(d.ID, fmt.Sprintf("==> prisma: provider %q is not managed by the platform; set %s yourself", info.Provider, envName))
 	}
 	slog.Info("prisma database provisioned", "service", svc.Slug, "provider", info.Provider)
+}
+
+// checkBuildDatabase holds a database that a build asks for to the limits and the quota of
+// the team, like one created through the API.
+func (s *Server) checkBuildDatabase(ctx context.Context, teamID string, in CreateDatabaseInput) error {
+	limited, err := s.teamLimited(ctx, teamID)
+	if err != nil {
+		return err
+	}
+	if limited {
+		if err := s.checkTeamCounts(ctx, teamID, 0, 0, 1); err != nil {
+			return err
+		}
+	}
+	return s.checkQuota(ctx, teamID, newDBUsage(in))
 }

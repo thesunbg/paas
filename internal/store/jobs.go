@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,8 +32,46 @@ func scanJob(row pgx.Row) (*JobRun, error) {
 }
 
 func (s *Store) CreateJobRun(ctx context.Context, serviceID, nodeID, containerID, trigger string) (*JobRun, error) {
-	return scanJob(s.q(ctx).QueryRow(ctx, `INSERT INTO job_runs (service_id, node_id, container_id, trigger) VALUES ($1,$2,$3,$4) RETURNING `+jobCols,
+	return createJobRun(ctx, s.q(ctx), serviceID, nodeID, containerID, trigger)
+}
+
+func createJobRun(ctx context.Context, q Querier, serviceID, nodeID, containerID, trigger string) (*JobRun, error) {
+	return scanJob(q.QueryRow(ctx, `INSERT INTO job_runs (service_id, node_id, container_id, trigger) VALUES ($1,$2,$3,$4) RETURNING `+jobCols,
 		serviceID, nodeID, containerID, trigger))
+}
+
+// ErrJobRunning: the service already has a run in progress.
+var ErrJobRunning = errors.New("a run of this job is already in progress")
+
+// PlaceJobRun records a run on the node pick chooses, under the lock PlaceInstance takes:
+// concurrent requests neither start a second run of the service nor reserve the same memory.
+func (s *Store) PlaceJobRun(ctx context.Context, serviceID, containerID, trigger string, pick func(nodes []Node, committed map[string][2]int) (*Node, error)) (*JobRun, error) {
+	var run *JobRun
+	err := pgx.BeginFunc(ctx, s.q(ctx), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('placement'))`); err != nil {
+			return err
+		}
+		if busy, err := runningJob(ctx, tx, serviceID); err != nil {
+			return err
+		} else if busy {
+			return ErrJobRunning
+		}
+		nodes, err := queryNodes(ctx, tx)
+		if err != nil {
+			return err
+		}
+		committed, err := nodeCommitted(ctx, tx)
+		if err != nil {
+			return err
+		}
+		node, err := pick(nodes, committed)
+		if err != nil {
+			return err
+		}
+		run, err = createJobRun(ctx, tx, serviceID, node.ID, containerID, trigger)
+		return err
+	})
+	return run, err
 }
 
 func (s *Store) FinishJobRun(ctx context.Context, id, status string, exitCode int, output string) error {
@@ -55,8 +94,12 @@ func (s *Store) JobRuns(ctx context.Context, serviceID string, limit int) ([]Job
 }
 
 func (s *Store) RunningJob(ctx context.Context, serviceID string) (bool, error) {
+	return runningJob(ctx, s.q(ctx), serviceID)
+}
+
+func runningJob(ctx context.Context, q Querier, serviceID string) (bool, error) {
 	var n int
-	err := s.q(ctx).QueryRow(ctx, `SELECT count(*) FROM job_runs WHERE service_id=$1 AND status='running' AND started_at > now() - interval '1 day'`, serviceID).Scan(&n)
+	err := q.QueryRow(ctx, `SELECT count(*) FROM job_runs WHERE service_id=$1 AND status='running' AND started_at > now() - interval '1 day'`, serviceID).Scan(&n)
 	return n > 0, err
 }
 

@@ -493,5 +493,20 @@
   "Short downtime: the service stops while its volumes are copied and checked.": "Gián đoạn ngắn: dịch vụ dừng trong lúc volume được sao chép và kiểm tra.",
   "restore": "khôi phục",
   "move": "chuyển",
-  "5xx (5 min):": "5xx (5 phút):"
+  "5xx (5 min):": "5xx (5 phút):",
+  "{name} is public now. Open it and finish its setup.": "{name} đã được công khai. Hãy mở và hoàn tất thiết lập.",
+  "Not public yet": "Chưa công khai",
+  "Whoever opens this app first can take it over: it asks for its administrator account, or starts with a well-known password. Publish it when it runs and you are ready to set it up right away.": "Ai mở ứng dụng này đầu tiên đều có thể chiếm quyền: ứng dụng yêu cầu tạo tài khoản quản trị hoặc khởi động với mật khẩu mặc định ai cũng biết. Hãy công khai khi ứng dụng đã chạy và bạn sẵn sàng thiết lập ngay.",
+  "Publish": "Công khai",
+  "Added {host}. Prove that it is yours with the DNS record shown below.": "Đã thêm {host}. Hãy chứng minh tên miền là của bạn bằng bản ghi DNS bên dưới.",
+  "{host} is verified": "{host} đã được xác minh",
+  "Not served yet: add this TXT record to the DNS of the domain, then verify.": "Chưa được phục vụ: thêm bản ghi TXT này vào DNS của tên miền rồi bấm xác minh.",
+  "unverified": "chưa xác minh",
+  "New webhook secret": "Khóa bí mật webhook mới",
+  "The current secret stops working at once: pushes do not deploy until you paste the new one into the webhook of the repository.": "Khóa hiện tại ngừng hoạt động ngay: các lần push sẽ không triển khai cho đến khi bạn dán khóa mới vào webhook của kho mã.",
+  "Create a new secret": "Tạo khóa mới",
+  "New webhook secret created": "Đã tạo khóa bí mật webhook mới",
+  "New secret": "Khóa mới",
+  "Do this after someone who could see it leaves the team.": "Hãy làm việc này khi người từng xem được khóa rời nhóm.",
+  "The stored token belongs to the previous host and will be removed; enter one for the new host if it needs it.": "Token đã lưu thuộc về máy chủ trước và sẽ bị xóa; hãy nhập token cho máy chủ mới nếu cần."
 }

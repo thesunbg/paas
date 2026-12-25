@@ -8,6 +8,7 @@
   import Icon from '../../components/Icon.svelte';
   import Status from '../../components/Status.svelte';
   import DeployBadge from '../../components/DeployBadge.svelte';
+  import PublishNotice from '../../components/PublishNotice.svelte';
   import CopyButton from '../../components/CopyButton.svelte';
   import { describeCron } from '../../lib/cron';
   import { t, tn, intlLocale } from '../../lib/i18n.svelte';
@@ -99,6 +100,7 @@
 </script>
 
 <div class="stack-lg">
+  <PublishNotice {detail} {reload} {canEdit} />
   {#if canEdit}
     <div class="row actions">
       <button class="primary" onclick={deploy} disabled={!!busy}>{#if busy === 'deploy'}<span class="spinner"></span>{:else}<Icon name="rocket" size={14} />{/if}{t('Deploy')}</button>

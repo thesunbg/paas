@@ -121,6 +121,9 @@ func (s *Server) registryService(ctx context.Context, pinNode string) (*store.Se
 // imageFor returns the image reference a node should run for a deployment,
 // pushing locally built images to the internal registry when the node is not the build node.
 func (s *Server) imageFor(ctx context.Context, d *store.Deployment, node *store.Node, logID string, force ...bool) (ref string, plainRegistry string, err error) {
+	if err := s.checkOwnImage(d); err != nil {
+		return "", "", err
+	}
 	if !strings.HasPrefix(d.Image, "paas.local/") || d.BuildNodeID == nil || *d.BuildNodeID == node.ID {
 		return d.Image, "", nil
 	}

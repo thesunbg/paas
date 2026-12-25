@@ -88,6 +88,8 @@ type Server struct {
 	netLast       map[string]netCounters // last network counters per instance / node (metricsLoop only)
 	stateBackupMu sync.Mutex
 
+	lookupTXT func(ctx context.Context, name string) ([]string, error) // nil: the system resolver (tests set it)
+
 	traffic *traffic
 	scaleMu sync.Mutex
 	scale   map[string]*scaleState

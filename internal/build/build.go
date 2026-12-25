@@ -234,6 +234,18 @@ func (b *Builder) checkout(ctx context.Context, req proto.BuildRequest, dest str
 	if req.CommitSHA != "" {
 		head, _ := gitOut(ctx, dest, "rev-parse", "HEAD")
 		if !strings.HasPrefix(head, req.CommitSHA) {
+			if req.CommitOnBranch {
+				ref := "HEAD"
+				if branch != "" {
+					ref = "refs/heads/" + branch
+				}
+				fetch := func(depth string) error {
+					return runStreaming(ctx, logR, dest, env, "git", append(slices.Clone(guard), "fetch", "--quiet", "--no-tags", "--depth", depth, "origin", ref)...)
+				}
+				if err := onBranch(ctx, dest, req.CommitSHA, fetch); err != nil {
+					return "", "", errors.New(redact(err.Error()))
+				}
+			}
 			if err := runStreaming(ctx, logR, dest, env, "git", append(slices.Clone(guard), "fetch", "--depth", "1", "origin", req.CommitSHA)...); err != nil {
 				return "", "", fmt.Errorf("fetch commit %s: %s", req.CommitSHA, redact(err.Error()))
 			}
@@ -253,6 +265,23 @@ func (b *Builder) checkout(ctx context.Context, req proto.BuildRequest, dest str
 		return "", "", err
 	}
 	return sha, msg, nil
+}
+
+// branchDepth is how far behind the tip of its branch a commit may be when CommitOnBranch
+// is set. The clone is shallow, so the history is fetched in two steps.
+var branchDepth = []string{"50", "1000"}
+
+// onBranch checks that a commit is in the history of the branch that fetch brings to dest.
+func onBranch(ctx context.Context, dest, sha string, fetch func(depth string) error) error {
+	for _, depth := range branchDepth {
+		if err := fetch(depth); err != nil {
+			return fmt.Errorf("fetch the branch history: %w", err)
+		}
+		if _, err := gitOut(ctx, dest, "merge-base", "--is-ancestor", sha, "FETCH_HEAD"); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("commit %s is not in the last %s commits of the branch; deploy it by hand if it is the one you want", sha, branchDepth[len(branchDepth)-1])
 }
 
 func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
