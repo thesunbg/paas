@@ -293,12 +293,13 @@ install_paasd() {
   fi
   # A control plane serves its own binary at <url>/download/paasd-linux-<arch>.
   case "$BINARY" in */download/paasd) BINARY="$BINARY-linux-$ARCH";; esac
+  local dl; dl="$(mktemp -d)"
   case "$BINARY" in
-    http*) fetch "$BINARY" /tmp/paasd.new ;;
-    *) cp "$BINARY" /tmp/paasd.new ;;
+    http*) fetch "$BINARY" "$dl/paasd" ;;
+    *) cp "$BINARY" "$dl/paasd" ;;
   esac
-  install -m 0755 /tmp/paasd.new /usr/local/bin/paasd
-  rm -f /tmp/paasd.new
+  install -m 0755 "$dl/paasd" /usr/local/bin/paasd
+  rm -rf "$dl"
   mkdir -p /etc/paas /var/lib/paas
   chmod 700 /var/lib/paas
 }
@@ -441,7 +442,11 @@ systemctl restart paasd
 if [ -e /etc/systemd/system/paasd-proxy.service ]; then systemctl restart paasd-proxy; fi
 
 if [ "$MODE" = server ]; then
-  log "done. Open ${SCHEME}://${DASH} (or http://$(hostname -I | awk '{print $1}'):8080) to create the administrator account."
+  ALT=""; [ "$HTTPS" = 1 ] || ALT=" (or http://$(hostname -I | awk '{print $1}'):8080)"
+  log "done. Open ${SCHEME}://${DASH}${ALT} to create the administrator account."
+  # Written by paasd while there is no account yet.
+  for _ in $(seq 1 60); do [ -s /var/lib/paas/setup-token ] && break; curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1 && break; sleep 1; done
+  [ ! -s /var/lib/paas/setup-token ] || log "setup token for the first account: $(cat /var/lib/paas/setup-token)"
   log "DNS: point *.${DOMAIN} and ${DASH} to this server."
 else
   log "done. This node registers itself with the control plane within a few seconds (see: journalctl -u paasd -f)."

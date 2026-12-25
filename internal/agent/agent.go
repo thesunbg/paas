@@ -5,11 +5,13 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -61,6 +63,10 @@ type Agent struct {
 
 	recvs  volumeRecvs // volume moves being received (volmove.go)
 	moveIP string      // tests only: the address volume moves use instead of the mesh address
+
+	archiving sync.Map // directories being archived
+	execMu    sync.Mutex
+	execs     map[string]int // users' commands running, per container (see execSlot)
 
 	jobsMu sync.Mutex
 	jobs   map[string]string // job run IDs being handled (see handleJob), reported in the heartbeat
@@ -220,6 +226,18 @@ func (a *Agent) Run(ctx context.Context) error {
 		update.Confirm(a.cfg.DataDir, Version)
 	}
 	go a.fenceLoop(ctx)
+	go func() {
+		t := time.NewTicker(diskCheckInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				a.checkDisk(ctx)
+			}
+		}
+	}()
 	slog.Info("agent ready", "node", a.cfg.NodeName, "id", a.nodeID, "roles", a.cfg.Roles, "address", a.cfg.NodeAddress)
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
@@ -360,8 +378,58 @@ func (a *Agent) handleStop(ctx context.Context, req *proto.StopRequest) *proto.G
 	return &proto.GenericReply{}
 }
 
+const (
+	maxTenantExecs    = 32 // on the node
+	maxContainerExecs = 8
+	diskCheckInterval = 5 * time.Minute
+)
+
+// execSlot limits the commands that users run through the API: each holds its output in memory.
+func (a *Agent) execSlot(container string) (release func(), ok bool) {
+	a.execMu.Lock()
+	defer a.execMu.Unlock()
+	if a.execs == nil {
+		a.execs = map[string]int{}
+	}
+	n := 0
+	for _, c := range a.execs {
+		n += c
+	}
+	if n >= maxTenantExecs || a.execs[container] >= maxContainerExecs {
+		return nil, false
+	}
+	a.execs[container]++
+	return func() {
+		a.execMu.Lock()
+		defer a.execMu.Unlock()
+		if a.execs[container]--; a.execs[container] <= 0 {
+			delete(a.execs, container)
+		}
+	}, true
+}
+
+// checkDisk evicts containers whose writable layer outgrew the limit, before they fill the node.
+func (a *Agent) checkDisk(ctx context.Context) {
+	if a.cfg.EphemeralMB <= 0 {
+		return
+	}
+	for id, size := range a.rt.OverDisk(ctx, int64(a.cfg.EphemeralMB)<<20) {
+		slog.Warn("disk limit: evicting container", "id", id, "size_mb", size>>20, "limit_mb", a.cfg.EphemeralMB)
+		if err := a.rt.Evict(ctx, id); err != nil {
+			slog.Error("evict", "id", id, "err", err)
+		}
+	}
+}
+
 func (a *Agent) handleExec(ctx context.Context, req *proto.ExecRequest) *proto.ExecReply {
 	var err error
+	if req.Tenant {
+		release, ok := a.execSlot(req.ContainerID)
+		if !ok {
+			return &proto.ExecReply{Error: "too many commands are running in this service or on its node; wait for one to finish"}
+		}
+		defer release()
+	}
 	if req.StdinFile, err = a.dataPath(req.StdinFile); err != nil {
 		return &proto.ExecReply{Error: err.Error()}
 	}
@@ -666,7 +734,7 @@ func (a *Agent) handleTransfer(ctx context.Context, req *proto.TransferRequest) 
 		}
 		resp, err := http.DefaultClient.Do(hreq)
 		if err != nil {
-			return &proto.TransferReply{Error: err.Error()}
+			return &proto.TransferReply{Error: withoutURL(err).Error()}
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 300 {
@@ -694,6 +762,20 @@ func (a *Agent) handleTransfer(ctx context.Context, req *proto.TransferRequest) 
 	return &proto.TransferReply{}
 }
 
+// withoutURL drops the URL from an HTTP client error: a signed one is a credential,
+// and these errors reach notifications and the dashboard.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
+	}
+	host := "object storage"
+	if u, perr := url.Parse(ue.URL); perr == nil && u.Host != "" {
+		host = u.Host
+	}
+	return fmt.Errorf("%s: %w", host, ue.Err)
+}
+
 // uploadFile PUTs f to req.URL, or part by part to req.PartURLs (one
 // hour per request) and returns the ETag of every part.
 func uploadFile(ctx context.Context, f *os.File, req *proto.TransferRequest) ([]string, error) {
@@ -711,7 +793,7 @@ func uploadFile(ctx context.Context, f *os.File, req *proto.TransferRequest) ([]
 		hreq.ContentLength = n
 		resp, err := http.DefaultClient.Do(hreq)
 		if err != nil {
-			return "", err
+			return "", withoutURL(err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 300 {

@@ -5,6 +5,7 @@ package resources
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/thesunbg/paas/internal/cron"
 	"github.com/thesunbg/paas/internal/model"
@@ -65,6 +66,12 @@ func Normalize(svcType string, spec *model.ServiceSpec) error {
 		return fmt.Errorf("replicas must be <= 50")
 	}
 	r := &spec.Resources
+	if r.MemoryLimitMB < 0 || r.MemoryRequestMB < 0 || r.CPULimitMillis < 0 || r.CPURequestMillis < 0 {
+		return fmt.Errorf("resources must not be negative")
+	}
+	if p := spec.HealthCheck.Path; p != "" && (!strings.HasPrefix(p, "/") || strings.ContainsAny(p, " \t\r\n")) {
+		return fmt.Errorf("the health check path must start with /")
+	}
 	if r.MemoryLimitMB == 0 {
 		size, _ := SizeByName("small")
 		if svcType == model.TypeDatabase {

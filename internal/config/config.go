@@ -74,6 +74,7 @@ type Agent struct {
 	SubnetPrefix   string   // PAAS_SUBNET_PREFIX, first octet pair base (default 10.200)
 	EvictPSI       float64  // PAAS_EVICT_PSI, memory PSI some avg10 threshold for eviction
 	EvictMinFreeMB int      // PAAS_EVICT_MIN_FREE_MB
+	EphemeralMB    int      // PAAS_CONTAINER_DISK_MB, most a container may write outside its volumes (0: no limit)
 	WGPort         int      // PAAS_WG_PORT, UDP port of the WireGuard mesh
 	Mesh           bool     // PAAS_MESH, connect to other nodes over WireGuard
 }
@@ -193,6 +194,7 @@ func LoadAgent() Agent {
 		Mesh:           envBool("PAAS_MESH", true),
 		EvictPSI:       envFloat("PAAS_EVICT_PSI", 40),
 		EvictMinFreeMB: envInt("PAAS_EVICT_MIN_FREE_MB", 256),
+		EphemeralMB:    envInt("PAAS_CONTAINER_DISK_MB", 20480),
 	}
 }
 

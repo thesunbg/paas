@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/thesunbg/paas/internal/detect"
@@ -51,9 +52,15 @@ var (
 	scopeRe     = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	directiveRe = regexp.MustCompile(`^#\s*([A-Za-z][A-Za-z0-9]*)\s*=\s*(.*?)\s*$`)
 	syntaxRe    = regexp.MustCompile(`^docker/dockerfile(:|@)\S+$`)
-	contRe      = regexp.MustCompile(`\\[ \t]*$`)
+	contRe      = regexp.MustCompile(`(^|[^\\])\\[ \t]*$`) // as BuildKit: a doubled backslash does not continue the line
+	heredocName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 	heredocRe   = regexp.MustCompile(`^\d*<<(-?)([^<]*)$`)
 )
+
+// instructions BuildKit knows. Anything else means that this scanner lost track of
+// where instructions start.
+var instructions = []string{"add", "arg", "cmd", "copy", "entrypoint", "env", "expose", "from", "healthcheck", "label",
+	"maintainer", "onbuild", "run", "shell", "stopsignal", "user", "volume", "workdir"}
 
 // vetDirectives checks the parser directives at the top of the file. A custom
 // `# syntax=` frontend would bypass every later check; a custom escape char
@@ -61,6 +68,15 @@ var (
 func vetDirectives(lines []string) error {
 	if len(lines) > 0 && strings.HasPrefix(lines[0], "#!") {
 		return fmt.Errorf("Dockerfile line 1: shebang syntax selection is not supported")
+	}
+	// BuildKit also reads "//syntax=..." and {"syntax": "..."} at the start of the file.
+	for i, l := range lines {
+		if t := strings.TrimSpace(l); t != "" {
+			if t[0] == '/' || t[0] == '{' {
+				return fmt.Errorf("Dockerfile line %d: not a Dockerfile instruction", i+1)
+			}
+			break
+		}
 	}
 	for i, l := range lines {
 		m := directiveRe.FindStringSubmatch(strings.TrimRight(l, "\r"))
@@ -106,7 +122,7 @@ func scopeCacheMounts(lines []string, scope string) ([]string, bool, error) {
 				sb.WriteString(s)
 				break
 			}
-			sb.WriteString(contRe.ReplaceAllString(s, ""))
+			sb.WriteString(contRe.ReplaceAllString(s, "$1"))
 			// Comment and blank lines inside a continued instruction are dropped by the Dockerfile parser.
 			for i < len(lines) && isBlankOrComment(lines[i]) {
 				i++
@@ -114,8 +130,17 @@ func scopeCacheMounts(lines []string, scope string) ([]string, bool, error) {
 		}
 		end := i
 		text := sb.String()
+		if strings.ContainsAny(text, "\v\f\r\x00\u0085\u00a0\u2028\u2029") {
+			return nil, false, fmt.Errorf("Dockerfile line %d: unusual white space is not supported", start+1)
+		}
 		kw := strings.ToLower(firstField(text))
+		if kw == "onbuild" && strings.Contains(text, "<<") {
+			return nil, false, fmt.Errorf("Dockerfile line %d: heredocs in ONBUILD are not supported", start+1)
+		}
 
+		if !slices.Contains(instructions, kw) {
+			return nil, false, fmt.Errorf("Dockerfile line %d: unknown instruction %q", start+1, kw)
+		}
 		if kw == "run" || kw == "copy" || kw == "add" {
 			var err error
 			if i, err = skipHeredocs(lines, i, text, start+1); err != nil {
@@ -152,14 +177,27 @@ func scopeCacheMounts(lines []string, scope string) ([]string, bool, error) {
 // skipHeredocs returns the index after the bodies of any heredocs opened on
 // the instruction text, which starts at 1-based line.
 func skipHeredocs(lines []string, i int, text string, line int) (int, error) {
-	for _, f := range strings.Fields(text) {
+	if !strings.Contains(text, "<<") {
+		return i, nil
+	}
+	// BuildKit splits the line like a shell. Where quotes or ${...} make that differ
+	// from splitting at white space, the two could disagree on what is a heredoc body.
+	words, err := shellWords(text)
+	if err != nil {
+		return 0, fmt.Errorf("Dockerfile line %d: %w", line, err)
+	}
+	docs := heredocWords(words)
+	if !slices.Equal(docs, heredocWords(strings.Fields(text))) {
+		return 0, fmt.Errorf("Dockerfile line %d: << inside quotes or ${...} is not supported; move the command to a script", line)
+	}
+	for _, f := range docs {
 		m := heredocRe.FindStringSubmatch(f)
-		if m == nil {
-			continue
+		name := m[2]
+		if n := len(name); n > 2 && (name[0] == '"' || name[0] == '\'') && name[n-1] == name[0] {
+			name = name[1 : n-1]
 		}
-		name := strings.Trim(m[2], `"'`)
-		if name == "" {
-			continue
+		if !heredocName.MatchString(name) {
+			return 0, fmt.Errorf("Dockerfile line %d: heredoc name %s is not supported", line, m[2])
 		}
 		for {
 			if i >= len(lines) {
@@ -176,6 +214,65 @@ func skipHeredocs(lines []string, i int, text string, line int) (int, error) {
 		}
 	}
 	return i, nil
+}
+
+// heredocWords are the words that open a heredoc.
+func heredocWords(words []string) []string {
+	var out []string
+	for _, w := range words {
+		if m := heredocRe.FindStringSubmatch(w); m != nil && m[2] != "" {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// shellWords splits like BuildKit's lexer: white space inside quotes, ${...} or
+// after a backslash does not end a word. Quotes and backslashes are kept.
+func shellWords(s string) ([]string, error) {
+	var words []string
+	var w strings.Builder
+	quote, depth := byte(0), 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			} else if c == '\\' && quote == '"' && i+1 < len(s) {
+				w.WriteByte(c)
+				i++
+				c = s[i]
+			}
+		case c == '\'' || c == '"':
+			quote = c
+		case c == '\\' && i+1 < len(s):
+			w.WriteByte(c)
+			i++
+			c = s[i]
+		case c == '$' && i+1 < len(s) && s[i+1] == '{':
+			depth++
+			w.WriteByte(c)
+			i++
+			c = s[i]
+		case c == '}' && depth > 0:
+			depth--
+		case (c == ' ' || c == '\t') && depth == 0:
+			if w.Len() > 0 {
+				words = append(words, w.String())
+				w.Reset()
+			}
+			continue
+		}
+		w.WriteByte(c)
+	}
+	if quote != 0 || depth != 0 {
+		return nil, fmt.Errorf("<< on a line with an unclosed quote or ${ is not supported")
+	}
+	if w.Len() > 0 {
+		words = append(words, w.String())
+	}
+	return words, nil
 }
 
 func firstField(s string) string {
@@ -210,6 +307,11 @@ func rewriteRun(text, scope string) (string, int, error) {
 		}
 		tok := rest[:end]
 		rest = rest[end:]
+		for _, c := range []byte(tok) {
+			if c <= ' ' || c > '~' || c == '\\' || c == '"' || c == '\'' {
+				return "", 0, fmt.Errorf("quoted or escaped flag %q is not supported", tok)
+			}
+		}
 		if strings.HasPrefix(tok, "--mount") {
 			val, ok := strings.CutPrefix(tok, "--mount=")
 			if !ok {
@@ -225,6 +327,9 @@ func rewriteRun(text, scope string) (string, int, error) {
 			tok = "--mount=" + nv
 		}
 		out.WriteString(tok)
+	}
+	if rest != "" && (rest[0] == 0x85 || rest[0] == 0xa0) { // white space to BuildKit, which reads bytes
+		return "", 0, fmt.Errorf("unusual white space is not supported")
 	}
 	out.WriteString(rest)
 	return out.String(), n, nil

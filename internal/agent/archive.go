@@ -32,14 +32,22 @@ func (a *Agent) handleArchive(ctx context.Context, req *proto.ArchiveRequest) *p
 	if err != nil || dir == "" || file == "" {
 		return &proto.ArchiveReply{Error: "dir and file are required"}
 	}
+	if _, busy := a.archiving.LoadOrStore(dir, true); busy {
+		return &proto.ArchiveReply{Error: "another archive of this directory is running"}
+	}
+	defer a.archiving.Delete(dir)
+	ctx, cancel := context.WithTimeout(ctx, archiveTimeout)
+	defer cancel()
 	if req.PauseContainer != "" {
-		if err := a.rt.Pause(ctx, req.PauseContainer); err != nil {
-			slog.Warn("archive: pause container", "id", req.PauseContainer, "err", err)
-		} else {
+		if err := a.rt.Pause(ctx, req.PauseContainer); err == nil {
 			defer func() { _ = a.rt.Resume(context.Background(), req.PauseContainer) }()
+		} else if a.rt.Running(req.PauseContainer) {
+			return &proto.ArchiveReply{Error: "freeze the container: " + err.Error()}
+		} else {
+			slog.Warn("archive: the container is not running", "id", req.PauseContainer, "err", err)
 		}
 	}
-	size, err := archiveDir(dir, file)
+	size, err := archiveDir(ctx, dir, file)
 	if err != nil {
 		return &proto.ArchiveReply{Error: err.Error()}
 	}
@@ -70,7 +78,54 @@ func (a *Agent) handleExtract(ctx context.Context, req *proto.ExtractRequest) *p
 	return &proto.GenericReply{}
 }
 
-func archiveDir(dir, file string) (int64, error) {
+// archiveTimeout is below the two hours the control plane waits.
+const archiveTimeout = 110 * time.Minute
+
+// checkSparse refuses trees that say they are far larger than what they hold on disk:
+// an archive writes every hole, so a few bytes could keep it busy for days.
+func checkSparse(ctx context.Context, dir string) error {
+	var apparent, stored int64
+	err := walkTree(dir, func(path string, h *tar.Header) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if h.Typeflag != tar.TypeReg {
+			return nil
+		}
+		apparent += h.Size
+		if st, err := os.Lstat(path); err == nil {
+			if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+				stored += sys.Blocks * 512
+			}
+		}
+		return nil
+	})
+	if err == nil && apparent > 10*stored+(10<<30) {
+		err = fmt.Errorf("sparse files: %d GB to archive but only %d MB on disk", apparent>>30, stored>>20)
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// ctxWriter stops a copy when ctx ends.
+type ctxWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (c ctxWriter) Write(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.w.Write(p)
+}
+
+func archiveDir(ctx context.Context, dir, file string) (int64, error) {
+	if err := checkSparse(ctx, dir); err != nil {
+		return 0, err
+	}
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		return 0, err
 	}
@@ -80,7 +135,7 @@ func archiveDir(dir, file string) (int64, error) {
 		return 0, err
 	}
 	zw := gzip.NewWriter(f)
-	tw := tar.NewWriter(zw)
+	tw := tar.NewWriter(ctxWriter{ctx, zw})
 	walkErr := writeTree(tw, dir, nil)
 	err = errors.Join(walkErr, tw.Close(), zw.Close(), f.Close())
 	if err != nil {

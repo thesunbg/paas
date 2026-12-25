@@ -438,3 +438,41 @@ func (s *Store) PlaceInstance(ctx context.Context, inst *Instance, pick func(nod
 	}
 	return out, node, nil
 }
+
+// ServiceAccessEpochs is the access epoch (see migration 037) of the team of every service with a role.
+func (s *Store) ServiceAccessEpochs(ctx context.Context, role string) (map[string]int64, error) {
+	rows, err := s.q(ctx).Query(ctx, `SELECT sv.id::text, t.access_epoch FROM services sv
+		JOIN projects p ON p.id=sv.project_id JOIN teams t ON t.id=p.team_id WHERE sv.spec->>'role'=$1`, role)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var id string
+		var epoch int64
+		if err := rows.Scan(&id, &epoch); err != nil {
+			return nil, err
+		}
+		out[id] = epoch
+	}
+	return out, rows.Err()
+}
+
+// KnownServices returns which of ids are services.
+func (s *Store) KnownServices(ctx context.Context, ids []string) (map[string]bool, error) {
+	rows, err := s.q(ctx).Query(ctx, `SELECT id::text FROM services WHERE id::text = ANY($1)`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}

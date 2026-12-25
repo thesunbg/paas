@@ -70,8 +70,9 @@ type Server struct {
 	evictMu   sync.Mutex
 	evictedOn map[string]time.Time // node id -> last eviction, per service key "svc/node"
 
-	wake *wakeGroup
-	http *http.Server
+	beats beatQueue
+	wake  *wakeGroup
+	http  *http.Server
 
 	clusterBase [2]int
 

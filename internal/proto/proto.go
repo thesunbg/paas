@@ -314,6 +314,7 @@ type ExecRequest struct {
 	StdinFile   string   `json:"stdin_file,omitempty"`  // host path read as stdin
 	StdoutFile  string   `json:"stdout_file,omitempty"` // host path stdout is written to
 	TimeoutSec  int      `json:"timeout_sec,omitempty"`
+	Tenant      bool     `json:"tenant,omitempty"` // a user's command: counted against the limits
 }
 
 type ExecReply struct {

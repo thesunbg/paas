@@ -24,6 +24,41 @@ type DNSServer struct {
 	upstreams []string
 	listening map[string]*dns.Server
 	client    *dns.Client
+
+	flightMu sync.Mutex
+	inflight int            // forwarded queries waiting for an upstream
+	bySource map[string]int // the same, per container
+}
+
+const (
+	maxForwards          = 1024
+	maxForwardsPerSource = 128
+)
+
+// forwardSlot limits the forwarded queries in flight; release it when ok.
+func (s *DNSServer) forwardSlot(addr net.Addr) (release func(), ok bool) {
+	src := ""
+	if addr != nil {
+		src, _, _ = net.SplitHostPort(addr.String())
+	}
+	s.flightMu.Lock()
+	defer s.flightMu.Unlock()
+	if s.inflight >= maxForwards || s.bySource[src] >= maxForwardsPerSource {
+		return nil, false
+	}
+	if s.bySource == nil {
+		s.bySource = map[string]int{}
+	}
+	s.inflight++
+	s.bySource[src]++
+	return func() {
+		s.flightMu.Lock()
+		defer s.flightMu.Unlock()
+		s.inflight--
+		if s.bySource[src]--; s.bySource[src] <= 0 {
+			delete(s.bySource, src)
+		}
+	}, true
 }
 
 func NewDNSServer() *DNSServer {
@@ -233,6 +268,12 @@ func (s *DNSServer) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 		_ = w.WriteMsg(m)
 		return
 	}
+	release, ok := s.forwardSlot(w.RemoteAddr())
+	if !ok {
+		dns.HandleFailed(w, req)
+		return
+	}
+	defer release()
 	netw := "udp"
 	if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
 		netw = "tcp"

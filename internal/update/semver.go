@@ -25,7 +25,10 @@ var preRe = regexp.MustCompile(`^[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$`)
 // Parse reads "v1.2.3", "1.2.3" or "v1.2.3-rc.1" (an optional "+build" suffix is ignored).
 func Parse(s string) (Version, bool) {
 	s = strings.TrimPrefix(strings.TrimSpace(s), "v")
-	s, _, _ = strings.Cut(s, "+")
+	s, build, hasBuild := strings.Cut(s, "+")
+	if hasBuild && !preRe.MatchString(build) {
+		return Version{}, false
+	}
 	core, pre, hasPre := strings.Cut(s, "-")
 	if hasPre && !preRe.MatchString(pre) {
 		return Version{}, false

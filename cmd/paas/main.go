@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,6 +43,9 @@ func loadConfig() cliConfig {
 		_ = json.Unmarshal(data, &c)
 	}
 	if v := os.Getenv("PAAS_SERVER"); v != "" {
+		if !sameServer(v, c.Server) {
+			c.Token = "" // the saved token belongs to the saved server
+		}
 		c.Server = v
 	}
 	if v := os.Getenv("PAAS_TOKEN"); v != "" {
@@ -54,6 +58,26 @@ func loadConfig() cliConfig {
 		c.Server = "http://127.0.0.1:8080"
 	}
 	return c
+}
+
+func sameServer(a, b string) bool {
+	return strings.EqualFold(strings.TrimRight(a, "/"), strings.TrimRight(b, "/"))
+}
+
+// checkTransport refuses to send credentials in clear text over a network.
+// PAAS_INSECURE_HTTP=1 allows it, for a server behind a VPN or on a test network.
+func checkTransport(server string) error {
+	u, err := url.Parse(server)
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("invalid server URL %q", server)
+	}
+	if u.Scheme == "https" || os.Getenv("PAAS_INSECURE_HTTP") == "1" {
+		return nil
+	}
+	if ip := net.ParseIP(u.Hostname()); u.Hostname() == "localhost" || (ip != nil && ip.IsLoopback()) {
+		return nil
+	}
+	return fmt.Errorf("%s is not https: your password and token would travel in clear text (set PAAS_INSECURE_HTTP=1 to allow it on a network you trust)", server)
 }
 
 func saveConfig(c cliConfig) error {
@@ -75,6 +99,9 @@ type apiError struct {
 func (e *apiError) Error() string { return fmt.Sprintf("%s (HTTP %d)", e.Msg, e.Status) }
 
 func call(method, path string, body, out any) error {
+	if err := checkTransport(cfg.Server); err != nil {
+		return err
+	}
 	var rd io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -112,6 +139,9 @@ func call(method, path string, body, out any) error {
 
 // stream reads a Server-Sent Events endpoint, printing `log` events. Returns the `done` payload.
 func stream(path string) (string, error) {
+	if err := checkTransport(cfg.Server); err != nil {
+		return "", err
+	}
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(cfg.Server, "/")+"/api/v1"+path, nil)
 	if err != nil {
 		return "", err
@@ -436,8 +466,13 @@ func cmdLogin(args []string) error {
 	server := fs.String("server", cfg.Server, "control plane URL")
 	email := fs.String("email", "", "email")
 	password := fs.String("password", os.Getenv("PAAS_PASSWORD"), "password")
+	setupToken := fs.String("setup-token", os.Getenv("PAAS_SETUP_TOKEN"), "setup token of a new installation (first account only)")
 	_ = fs.Parse(args)
 	cfg.Server = strings.TrimRight(*server, "/")
+	cfg.Token = "" // never send the token of another server or account
+	if err := checkTransport(cfg.Server); err != nil {
+		return err
+	}
 	if *email == "" {
 		*email = prompt("Email: ", false)
 	}
@@ -454,6 +489,9 @@ func cmdLogin(args []string) error {
 	if setup.NeedsSetup {
 		fmt.Fprintln(os.Stderr, "No users yet: creating the administrator account.")
 		path = "/auth/register"
+		if *setupToken == "" {
+			*setupToken = prompt("Setup token (printed by the installer, or: sudo cat /var/lib/paas/setup-token): ", false)
+		}
 	}
 	var out struct {
 		Token string `json:"token"`
@@ -461,8 +499,11 @@ func cmdLogin(args []string) error {
 			Email string `json:"email"`
 		} `json:"user"`
 	}
-	cfg.Token = ""
-	if err := call(http.MethodPost, path, map[string]string{"email": *email, "password": *password}, &out); err != nil {
+	body := map[string]string{"email": *email, "password": *password}
+	if setup.NeedsSetup {
+		body["setup_token"] = *setupToken
+	}
+	if err := call(http.MethodPost, path, body, &out); err != nil {
 		return err
 	}
 	cfg.Token = out.Token

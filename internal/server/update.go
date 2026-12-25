@@ -550,6 +550,10 @@ func (s *Server) handleStartUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 502, "release: "+err.Error())
 		return
 	}
+	if in.Version != "" && strings.TrimPrefix(rel.Tag, "v") != strings.TrimPrefix(in.Version, "v") {
+		writeError(w, 502, "the release server answered with "+rel.Tag+" instead of "+in.Version)
+		return
+	}
 	cps, err := s.store.ControlPlanes(ctx)
 	if err != nil {
 		writeError(w, 500, err.Error())

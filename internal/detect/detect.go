@@ -67,6 +67,12 @@ func Detect(dir string, opt Options) (*Plan, error) {
 	if opt.Dockerfile != "" && !filepath.IsLocal(opt.Dockerfile) {
 		return nil, fmt.Errorf("dockerfile %s is outside the repository", opt.Dockerfile)
 	}
+	for name, v := range map[string]string{"install command": opt.Build.InstallCmd, "build command": opt.Build.BuildCmd,
+		"start command": opt.Build.StartCmd, "output directory": opt.Build.OutputDir} {
+		if strings.ContainsAny(v, "\r\n") {
+			return nil, fmt.Errorf("the %s must be one line (join commands with &&)", name)
+		}
+	}
 	if opt.Build.Builder != "auto" {
 		df := opt.Dockerfile
 		if df == "" {
@@ -165,7 +171,12 @@ func exposedPort(path string) int {
 // secretEnv sources build-time environment from a BuildKit secret so values never land in image layers.
 const secretEnv = `if [ -f /run/secrets/paasenv ]; then set -a; . /run/secrets/paasenv; set +a; fi;`
 
-func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'" }
+// shQuote quotes s for a RUN line. A line break would start a new Dockerfile
+// instruction; Detect refuses them in settings, so none is expected here.
+func shQuote(s string) string {
+	s = strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
 
 func runWithEnv(cmd string) string {
 	return "RUN --mount=type=secret,id=paasenv sh -c " + shQuote(secretEnv+" "+cmd)
@@ -768,7 +779,7 @@ func (d *detector) php() (*Plan, error) {
 
 // ---------- Rust ----------
 
-var cargoNameRe = regexp.MustCompile(`(?m)^\s*name\s*=\s*"([^"]+)"`)
+var cargoNameRe = regexp.MustCompile(`(?m)^\s*name\s*=\s*"([A-Za-z0-9_-]+)"`)
 
 func (d *detector) rust() (*Plan, error) {
 	plan := &Plan{Language: "rust", Port: DefaultPort}

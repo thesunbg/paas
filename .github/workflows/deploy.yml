@@ -3,7 +3,9 @@ name: deploy
 # Installs (or upgrades) paas on a server over SSH as the unprivileged user `deploy`,
 # which may sudo only /usr/local/sbin/paas-deploy (see scripts/paas-deploy-setup.sh).
 #
-# Repository secrets: DEPLOY_SSH_KEY (private key), DEPLOY_KNOWN_HOSTS (pinned host key line).
+# Secrets of the `production` environment, not of the repository (a workflow on any branch can read
+# those): DEPLOY_SSH_KEY (private key), DEPLOY_KNOWN_HOSTS (pinned host key line). Under Settings >
+# Environments > production, limit the deployment branches to `deploy`.
 # Repository variables: PAAS_DEPLOY_HOST, PAAS_DEPLOY_PORT, PAAS_DEPLOY_USER, PAAS_DOMAIN,
 #   PAAS_DASHBOARD_DOMAIN, PAAS_HTTPS (default true), PAAS_EMAIL.
 on:

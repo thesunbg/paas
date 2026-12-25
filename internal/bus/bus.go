@@ -176,6 +176,24 @@ func Publish(nc *nats.Conn, subject string, v any) error {
 	return nc.Publish(subject, data)
 }
 
+// ReplyOK reports whether a request may be answered: its reply subject must be an
+// inbox, and on paas.node.<id>.* not the inbox of another node. The sender picks that
+// subject, and an answer is published with the control plane's permissions.
+func ReplyOK(m *nats.Msg) bool {
+	rest, ok := strings.CutPrefix(m.Reply, "_INBOX.")
+	if !ok {
+		return false
+	}
+	// Node inboxes are _INBOX.<node id>.…; the others start with an id without dashes.
+	if id, ok := strings.CutPrefix(m.Subject, "paas.node."); ok {
+		id, _, _ = strings.Cut(id, ".")
+		if owner, _, _ := strings.Cut(rest, "."); strings.Contains(owner, "-") && owner != id {
+			return false
+		}
+	}
+	return true
+}
+
 // recovered keeps a panic in one request from ending the process, like net/http
 // does; the caller of the request sees a timeout.
 func recovered(subject string) {
@@ -195,7 +213,7 @@ func Handle[Req any, Rep any](nc *nats.Conn, subject string, fn func(context.Con
 				return
 			}
 			rep := fn(context.Background(), &req)
-			if m.Reply == "" || rep == nil {
+			if !ReplyOK(m) || rep == nil {
 				return
 			}
 			data, err := json.Marshal(rep)
@@ -218,7 +236,7 @@ func HandleQueue[Req any, Rep any](nc *nats.Conn, subject, queue string, fn func
 				return
 			}
 			rep := fn(context.Background(), &req)
-			if m.Reply == "" || rep == nil {
+			if !ReplyOK(m) || rep == nil {
 				return
 			}
 			if data, err := json.Marshal(rep); err == nil {

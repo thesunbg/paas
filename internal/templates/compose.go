@@ -833,15 +833,30 @@ func ensureDB(plan *ComposePlan, dbs map[string]bool, engine string) string {
 
 // ComposeEnvFiles lists the repository files that may hold the env files of a
 // compose file in dir (see EnvFileCandidates), for the build node to send along.
+const (
+	maxEnvFiles = 50 // of one service
+)
+
 func ComposeEnvFiles(data []byte, dir string) []string {
 	var f composeFile
 	if safeyaml.Unmarshal(data, &f) != nil {
 		return nil
 	}
-	seen := map[string]bool{}
+	if len(f.Services) > maxComposeServices {
+		return nil
+	}
+	seen, refs := map[string]bool{}, map[string]bool{}
 	var out []string
 	for _, cs := range f.Services {
-		for _, ref := range envFilePaths(cs.EnvFile) {
+		paths := envFilePaths(cs.EnvFile)
+		if len(paths) > maxEnvFiles {
+			paths = paths[:maxEnvFiles]
+		}
+		for _, ref := range paths {
+			if refs[ref] {
+				continue
+			}
+			refs[ref] = true
 			for _, c := range EnvFileCandidates(dir, ref) {
 				if !seen[c] {
 					seen[c] = true

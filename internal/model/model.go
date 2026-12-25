@@ -179,6 +179,7 @@ type RouteGate struct {
 
 type RouteTable struct {
 	Version   int64     `json:"version"`
+	Epoch     string    `json:"epoch,omitempty"` // of the process that counts Version
 	Routes    []Route   `json:"routes"`
 	Generated time.Time `json:"generated"`
 	// TCP exposes managed databases on DBHost:<port> through every edge proxy.

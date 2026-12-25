@@ -885,7 +885,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	s.store.Audit(r.Context(), &u.ID, &p.TeamID, "service.exec", svc.Slug+": "+in.Command)
 	var rep proto.ExecReply
-	err := s.requestAgent(r.Context(), target.NodeID, proto.CmdExec, proto.ExecRequest{ContainerID: target.ContainerID, Cmd: []string{"/bin/sh", "-c", in.Command}, TimeoutSec: 120}, &rep, 130*time.Second)
+	err := s.requestAgent(r.Context(), target.NodeID, proto.CmdExec, proto.ExecRequest{ContainerID: target.ContainerID, Cmd: []string{"/bin/sh", "-c", in.Command}, TimeoutSec: 120, Tenant: true}, &rep, 130*time.Second)
 	if err != nil {
 		writeError(w, 502, err.Error())
 		return
