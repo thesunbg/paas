@@ -352,6 +352,9 @@ func (s *Server) handleGitLabWebhook(w http.ResponseWriter, r *http.Request) {
 			ignored(w, "merge requests from forks do not get previews")
 			return
 		}
+		if ev.PullRequest.Head.Repo.CloneURL == "" {
+			ev.PullRequest.Head.Repo.CloneURL = svc.Source.Repo // same project, checked above
+		}
 		s.handlePullRequestEvent(w, r, svc, ev)
 	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored", "event": event})
@@ -532,6 +535,7 @@ func (s *Server) handleBitbucketWebhook(w http.ResponseWriter, r *http.Request) 
 			ignored(w, "pull requests from forks do not get previews")
 			return
 		}
+		ev.PullRequest.Head.Repo.CloneURL = svc.Source.Repo // same repository, checked above
 		s.handlePullRequestEvent(w, r, svc, ev)
 	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored", "event": key})

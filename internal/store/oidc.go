@@ -111,7 +111,7 @@ type OIDCIdentity struct {
 // UserByOIDCSubject returns the account linked to (provider, subject), or ErrNotFound.
 func (s *Store) UserByOIDCSubject(ctx context.Context, providerID, subject string) (*User, error) {
 	return scanUser(s.q(ctx).QueryRow(ctx, `SELECT u.id, u.email, u.name, u.password_hash, u.is_admin, u.totp_enabled, u.totp_secret_enc,
-		COALESCE(u.github_id, 0), COALESCE(u.github_login, ''), u.created_at
+		COALESCE(u.github_id, 0), COALESCE(u.github_login, ''), u.email_verified, u.created_at
 		FROM oidc_identities i JOIN users u ON u.id=i.user_id WHERE i.provider_id=$1 AND i.subject=$2`, providerID, subject))
 }
 

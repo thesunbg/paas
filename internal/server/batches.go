@@ -704,6 +704,9 @@ func (s *Server) createLearner(ctx context.Context, name, email, project string)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("account %s: %w", email, err)
 	}
+	if err := s.store.VerifyEmail(ctx, u.ID); err != nil { // created by an administrator
+		return u.ID, "", nil, err
+	}
 	team, err := s.store.CreateTeam(ctx, name+"'s team", util.Slugify(name)+"-"+util.RandomToken(2), u.ID, false)
 	if err != nil {
 		return u.ID, "", nil, err

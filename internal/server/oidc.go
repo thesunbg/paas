@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/oauth2"
 
 	"github.com/thesunbg/paas/internal/store"
@@ -365,11 +366,19 @@ func (s *Server) oidcUser(r *http.Request, p *store.OIDCProvider, res *oidcResul
 		if !inDomains(res.Email, p.TrustedDomains) || existing.IsAdmin {
 			return nil, explicit
 		}
+		if !existing.EmailVerified {
+			// Anyone could have registered this address: the provider just proved who
+			// owns it, so whoever holds the old credentials loses the account.
+			if err := s.claimUser(ctx, existing); err != nil {
+				return nil, err
+			}
+			s.store.Audit(ctx, &existing.ID, nil, "user.claim", p.Slug+" "+res.Email)
+		}
 		if err := s.store.LinkOIDC(ctx, p.ID, res.Subject, existing.ID, res.Email); err != nil {
 			return nil, err
 		}
 		slog.Info("oidc identity linked by trusted domain", "provider", p.Slug, "email", res.Email)
-		return existing, nil
+		return s.store.UserByID(ctx, existing.ID)
 	case !errors.Is(err, store.ErrNotFound):
 		return nil, err
 	}
@@ -393,6 +402,9 @@ func (s *Server) oidcUser(r *http.Request, p *store.OIDCProvider, res *oidcResul
 	if err := s.store.LinkOIDC(ctx, p.ID, res.Subject, nu.ID, res.Email); err != nil {
 		return nil, err
 	}
+	if err := s.store.VerifyEmail(ctx, nu.ID); err != nil {
+		return nil, err
+	}
 	s.store.Audit(ctx, &nu.ID, nil, "user.create.oidc", p.Slug+" "+res.Email)
 	slog.Info("account created with oidc", "provider", p.Slug, "email", res.Email)
 	return nu, nil
@@ -408,7 +420,30 @@ func (s *Server) linkOIDC(ctx context.Context, p *store.OIDCProvider, res *oidcR
 	if other, err := s.store.UserByOIDCSubject(ctx, p.ID, res.Subject); err == nil && other.ID != userID {
 		return fmt.Errorf("this %s account is already linked to another user", p.Name)
 	}
-	return s.store.LinkOIDC(ctx, p.ID, res.Subject, userID, res.Email)
+	if err := s.store.LinkOIDC(ctx, p.ID, res.Subject, userID, res.Email); err != nil {
+		return err
+	}
+	if res.EmailVerified {
+		s.verifyOwnEmail(ctx, userID, res.Email)
+	}
+	return nil
+}
+
+// verifyOwnEmail marks a signed-in account's address as proven when a provider
+// vouches for the same one.
+func (s *Server) verifyOwnEmail(ctx context.Context, userID, email string) {
+	if u, err := s.store.UserByID(ctx, userID); err == nil && !u.EmailVerified && email != "" && strings.EqualFold(u.Email, email) {
+		_ = s.store.VerifyEmail(ctx, userID)
+	}
+}
+
+// claimUser hands an account to the proven owner of its address, with a random password.
+func (s *Server) claimUser(ctx context.Context, u *store.User) error {
+	hash, err := bcrypt.GenerateFromPassword([]byte(util.RandomToken(24)), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	return s.store.ClaimUser(ctx, u.ID, string(hash))
 }
 
 // applyGroupRoles sets the team roles the provider's groups map to. The

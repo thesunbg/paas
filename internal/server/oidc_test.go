@@ -392,6 +392,7 @@ func TestOIDCTwoFactor(t *testing.T) {
 	f := newFakeIdP(t)
 	mkUser(t, s, "owner@example.com", "password1", true)
 	u := mkUser(t, s, "t@corp.test", "password1", false)
+	_ = s.store.VerifyEmail(context.Background(), u.ID)
 	if err := s.store.SetTOTP(context.Background(), u.ID, s.box.MustEncrypt("JBSWY3DPEHPK3PXP"), true); err != nil {
 		t.Fatal(err)
 	}

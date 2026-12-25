@@ -350,6 +350,8 @@ func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Email string `json:"email"`
 		Role  string `json:"role"`
+		// AllowUnverified adds an account whose holder never proved to own the address.
+		AllowUnverified bool `json:"allow_unverified"`
 	}
 	if err := decode(r, &in); err != nil {
 		writeError(w, 400, err.Error())
@@ -363,6 +365,12 @@ func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
 	if existing, err := s.store.UserByEmail(r.Context(), in.Email); err == nil {
 		if role, err := s.store.MemberRole(r.Context(), team, existing.ID); err == nil && role == "owner" {
 			writeError(w, 403, "the team owner's role cannot be changed")
+			return
+		} else if err != nil && !existing.EmailVerified && !in.AllowUnverified {
+			// Anyone can register any address while sign-up is open: whoever adds the
+			// account has to know that it is really their colleague's.
+			writeJSON(w, 409, map[string]any{"code": "email_unverified",
+				"error": "there is an account with this address, but its holder has not proven to own it: check with them that they created it, then add them again with allow_unverified"})
 			return
 		}
 	}
@@ -386,6 +394,9 @@ func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
 		pass := util.RandomPassword(16)
 		u, err = s.createUser(r, credentialsInput{Email: in.Email, Password: pass}, false)
 		resp["temporary_password"] = pass
+		if err == nil && currentUser(r).IsAdmin {
+			_ = s.store.VerifyEmail(r.Context(), u.ID)
+		}
 	}
 	if err != nil {
 		writeError(w, 500, err.Error())

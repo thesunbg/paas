@@ -208,6 +208,8 @@ type Heartbeat struct {
 	// Jobs are the job run IDs whose CmdJob request this agent is handling right now. nil means
 	// an agent that predates the field (do nothing); the agent always sends a non-nil slice.
 	Jobs []string `json:"jobs"`
+	// JobContainers maps the run IDs in Jobs to their containers.
+	JobContainers map[string]string `json:"job_containers,omitempty"`
 }
 
 // HeartbeatAck answers a heartbeat once the control plane has recorded it. The agent's

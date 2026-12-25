@@ -153,6 +153,9 @@ func (s *Server) applyInput(svc *store.Service, in *serviceInput) error {
 		spec.Schedule = strings.TrimSpace(*in.Schedule)
 	}
 	if in.JobTimeoutSec != nil {
+		if t := *in.JobTimeoutSec; t < 0 || t > maxJobTimeoutSec {
+			return fmt.Errorf("job timeout: at most %d seconds (%d hours)", maxJobTimeoutSec, maxJobTimeoutSec/3600)
+		}
 		spec.JobTimeoutSec = *in.JobTimeoutSec
 	}
 	if in.VolumeBackupHours != nil {
@@ -683,6 +686,13 @@ func (s *Server) checkCustomDomain(r *http.Request, host string) error {
 	}
 	if (host == s.cfg.BaseDomain || strings.HasSuffix(host, "."+s.cfg.BaseDomain)) && !currentUser(r).IsAdmin {
 		return fmt.Errorf("hostnames under the platform domain are reserved")
+	}
+	if !currentUser(r).IsAdmin {
+		if former, err := s.formerHost(r.Context(), host); err != nil {
+			return err
+		} else if former {
+			return fmt.Errorf("hostname %q belongs to a former address of the platform; an administrator can add it", host)
+		}
 	}
 	return nil
 }

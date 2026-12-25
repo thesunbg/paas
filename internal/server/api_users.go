@@ -64,6 +64,12 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err.Error())
 		return
 	}
+	// The administrator vouches for the address and hands over the password.
+	if err := s.store.VerifyEmail(r.Context(), u.ID); err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	u.EmailVerified = true
 	me := currentUser(r)
 	s.store.Audit(r.Context(), &me.ID, nil, "user.create", u.Email)
 	out := map[string]any{"user": u}
@@ -73,7 +79,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, out)
 }
 
-// PATCH /api/v1/users/{id} {name?, is_admin?, password?, reset_password?, disable_2fa?}
+// PATCH /api/v1/users/{id} {name?, is_admin?, password?, reset_password?, disable_2fa?, verify_email?}
 func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
@@ -89,6 +95,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		Password      string  `json:"password"`
 		ResetPassword bool    `json:"reset_password"`
 		Disable2FA    bool    `json:"disable_2fa"`
+		VerifyEmail   bool    `json:"verify_email"`
 	}
 	if err := decode(r, &in); err != nil {
 		writeError(w, 400, err.Error())
@@ -118,6 +125,12 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.UpdateUser(r.Context(), u.ID, name, admin); err != nil {
 		writeError(w, 500, err.Error())
 		return
+	}
+	if in.VerifyEmail {
+		if err := s.store.VerifyEmail(r.Context(), u.ID); err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
 	}
 	out := map[string]any{}
 	if in.ResetPassword || in.Password != "" {

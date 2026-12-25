@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -71,7 +72,9 @@ type ghState struct {
 	UserID string `json:"u"`
 	TeamID string `json:"t,omitempty"`
 	Return string `json:"r,omitempty"`
-	Exp    int64  `json:"e"`
+	// Browser is the hash of the ghBrowserCookie of the browser that started the flow.
+	Browser string `json:"b,omitempty"`
+	Exp     int64  `json:"e"`
 }
 
 func (s *Server) ghStateKey(ctx context.Context) ([]byte, error) {
@@ -130,6 +133,64 @@ func (s *Server) verifyState(ctx context.Context, raw, kind string) (*ghState, e
 		return nil, errors.New("this link expired, please try again")
 	}
 	return &st, nil
+}
+
+// The cookie that ties a GitHub redirect to the browser that asked for it. Over
+// HTTPS it has the __Host- prefix: no other host of the domain can set it.
+const ghBrowserCookie = "paas_github"
+
+func ghCookieName(r *http.Request) string {
+	if isHTTPS(r) {
+		return "__Host-" + ghBrowserCookie
+	}
+	return ghBrowserCookie
+}
+
+func isHTTPS(r *http.Request) bool {
+	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
+}
+
+// browserState is signState for a flow that must end in the browser it started
+// in. The cookie is kept while flows are open, so several tabs do not disturb each other.
+func (s *Server) browserState(w http.ResponseWriter, r *http.Request, st ghState) (string, error) {
+	val := ""
+	if c, err := r.Cookie(ghCookieName(r)); err == nil && len(c.Value) >= 32 {
+		val = c.Value
+	} else {
+		val = util.RandomToken(32)
+	}
+	http.SetCookie(w, &http.Cookie{Name: ghCookieName(r), Value: val, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: isHTTPS(r), MaxAge: int(time.Hour.Seconds())})
+	st.Browser = util.HashToken(val)
+	return s.signState(r.Context(), st)
+}
+
+// verifyBrowserState is verifyState plus the check that this browser started the flow.
+func (s *Server) verifyBrowserState(r *http.Request, kind string) (*ghState, error) {
+	st, err := s.verifyState(r.Context(), r.URL.Query().Get("state"), kind)
+	if err != nil {
+		return nil, err
+	}
+	c, err := r.Cookie(ghCookieName(r))
+	if err != nil || st.Browser == "" || subtle.ConstantTimeCompare([]byte(util.HashToken(c.Value)), []byte(st.Browser)) != 1 {
+		return nil, errOtherBrowser
+	}
+	return st, nil
+}
+
+var errOtherBrowser = errors.New("this was not started in this browser or expired; please try again")
+
+// sessionUser is the user of the dashboard session cookie, for routes GitHub redirects to.
+func (s *Server) sessionUser(r *http.Request) *store.User {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return nil
+	}
+	u, err := s.store.UserBySession(r.Context(), util.HashToken(c.Value))
+	if err != nil {
+		return nil
+	}
+	return u
 }
 
 // safeReturn only allows redirects back into the dashboard.
@@ -201,7 +262,7 @@ func (s *Server) handleGitHubAppManifest(w http.ResponseWriter, r *http.Request)
 		}
 		in.Name = strings.TrimRight(in.Name, "-") + "-" + strings.ToLower(util.RandomToken(2))
 	}
-	state, err := s.signState(r.Context(), ghState{Kind: "manifest", UserID: currentUser(r).ID})
+	state, err := s.browserState(w, r, ghState{Kind: "manifest", UserID: currentUser(r).ID})
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return
@@ -221,7 +282,7 @@ func (s *Server) handleGitHubAppManifest(w http.ResponseWriter, r *http.Request)
 // GET /api/v1/github/app/callback?code=&state= (GitHub redirects here after creating the app)
 func (s *Server) handleGitHubAppCallback(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	st, err := s.verifyState(ctx, r.URL.Query().Get("state"), "manifest")
+	st, err := s.verifyBrowserState(r, "manifest")
 	if err != nil {
 		http.Redirect(w, r, withQuery("/#/settings/github", "github_error", err.Error()), http.StatusFound)
 		return
@@ -295,7 +356,7 @@ func (s *Server) handleTeamGitHub(w http.ResponseWriter, r *http.Request) {
 		out["app_slug"] = c.App().Slug
 		role, _ := s.teamRole(r, team)
 		if roleRank[role] >= roleRank["developer"] {
-			st, err := s.signState(r.Context(), ghState{Kind: "install", UserID: currentUser(r).ID, TeamID: team, Return: safeReturn(r.URL.Query().Get("return"))})
+			st, err := s.browserState(w, r, ghState{Kind: "install", UserID: currentUser(r).ID, TeamID: team, Return: safeReturn(r.URL.Query().Get("return"))})
 			if err != nil {
 				writeError(w, 500, err.Error())
 				return
@@ -315,15 +376,21 @@ func (s *Server) handleGitHubInstalled(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, withQuery(ret, "github_error", msg), http.StatusFound)
 	}
 	// "Sign in with GitHub" and account linking return to the same callback URL.
-	if st, err := s.verifyState(ctx, q.Get("state"), "login"); err == nil {
+	if st, err := s.verifyBrowserState(r, "login"); err == nil {
 		s.finishGitHubLogin(w, r, st)
 		return
-	}
-	if st, err := s.verifyState(ctx, q.Get("state"), "link"); err == nil {
-		s.finishGitHubLink(w, r, st)
+	} else if errors.Is(err, errOtherBrowser) {
+		fail("/#/login", err.Error())
 		return
 	}
-	st, err := s.verifyState(ctx, q.Get("state"), "install")
+	if st, err := s.verifyBrowserState(r, "link"); err == nil {
+		s.finishGitHubLink(w, r, st)
+		return
+	} else if errors.Is(err, errOtherBrowser) {
+		fail("/#/settings/security", err.Error())
+		return
+	}
+	st, err := s.verifyBrowserState(r, "install")
 	if err != nil {
 		// Installed or changed from GitHub's own settings page: nothing to link.
 		if q.Get("setup_action") == "update" {
@@ -334,6 +401,10 @@ func (s *Server) handleGitHubInstalled(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ret := safeReturn(st.Return)
+	if u := s.sessionUser(r); u == nil || u.ID != st.UserID {
+		fail(ret, "sign in to the account that started this, then try again")
+		return
+	}
 	id, err := strconv.ParseInt(q.Get("installation_id"), 10, 64)
 	if err != nil || id <= 0 {
 		fail(ret, "missing installation id")
@@ -377,6 +448,18 @@ func (s *Server) handleGitHubInstalled(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		fail(ret, err.Error())
 		return
+	}
+	// Reaching one repository is not enough: the team gets every repository of the installation.
+	if err := c.UserAdministers(ctx, userToken, inst); err != nil {
+		fail(ret, err.Error())
+		return
+	}
+	if old, err := s.store.GitHubInstallation(ctx, id); err == nil && old.TeamID != st.TeamID {
+		oldRole, _ := s.store.MemberRole(ctx, old.TeamID, st.UserID)
+		if u, uerr := s.store.UserByID(ctx, st.UserID); uerr != nil || !u.IsAdmin && roleRank[oldRole] < roleRank["admin"] {
+			fail(ret, "this GitHub installation is already connected to another team; an administrator of that team has to disconnect it first")
+			return
+		}
 	}
 	if err := s.store.UpsertGitHubInstallation(ctx, store.GitHubInstallation{
 		InstallationID: id, TeamID: st.TeamID, AccountLogin: inst.Account.Login, AccountType: inst.Account.Type,

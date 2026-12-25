@@ -60,8 +60,9 @@ func (s *Server) handlePullRequestEvent(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull request targets " + ev.PullRequest.Base.Ref})
 		return
 	}
-	if u := ev.PullRequest.Head.Repo.CloneURL; u != "" && !sameRepo(u, svc.Source.Repo) {
-		// Never run code from forks with this service's secrets and git token.
+	if ev.Action != "closed" && !sameRepo(ev.PullRequest.Head.Repo.CloneURL, svc.Source.Repo) {
+		// Never run code from forks with this service's secrets and git token. A
+		// deleted fork has no repository at all: also not ours.
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull requests from forks do not get previews"})
 		return
 	}

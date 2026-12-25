@@ -444,5 +444,11 @@
   "{team} usage": "Mức sử dụng của {team}",
   "— GitHub must be able to reach this address for webhooks.": "— GitHub phải truy cập được địa chỉ này để gửi webhook.",
   "— share it securely, it is shown only once:": "— hãy chia sẻ an toàn, mật khẩu chỉ hiển thị một lần:",
-  "Created at": "Tạo lúc"
+  "Created at": "Tạo lúc",
+  "Unconfirmed account": "Tài khoản chưa xác nhận",
+  "An account with the address {email} exists, but nobody has proven that it belongs to the owner of that address. Ask them whether they created it before you give it access to {team}.": "Đã có tài khoản dùng địa chỉ {email}, nhưng chưa có gì chứng minh nó thuộc về chủ của địa chỉ này. Hãy hỏi họ có tự tạo tài khoản đó không trước khi cho nó truy cập {team}.",
+  "It is theirs, add it": "Đúng là của họ, thêm vào",
+  "Confirm address": "Xác nhận địa chỉ",
+  "Confirm that the account {email} belongs to the owner of that address? If you did not create it, reset its password first.": "Xác nhận tài khoản {email} thuộc về chủ của địa chỉ này? Nếu không phải bạn tạo, hãy đặt lại mật khẩu của nó trước.",
+  "address not confirmed": "địa chỉ chưa xác nhận"
 }

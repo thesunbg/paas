@@ -16,6 +16,10 @@ import (
 	"github.com/thesunbg/paas/internal/util"
 )
 
+// maxJobTimeoutSec stays well below the time a deleted project's network index is
+// kept unused (store.netIndexCooldown): no job outlives its project's network.
+const maxJobTimeoutSec = 12 * 3600
+
 // cronLoop starts scheduled jobs at the top of every minute (UTC).
 func (s *Server) cronLoop(ctx context.Context) {
 	for {
@@ -90,6 +94,7 @@ func (s *Server) runJob(ctx context.Context, svc *store.Service, trigger string,
 	if timeout <= 0 {
 		timeout = 3600
 	}
+	timeout = min(timeout, maxJobTimeoutSec) // set before there was a limit
 	req := proto.RunRequest{
 		InstanceID: run.ID, ServiceID: svc.ID, ContainerID: containerID, NetIndex: proj.NetIndex, DNSSearch: proj.Slug + ".internal", Hostname: svc.Slug,
 		Image: image, PullImage: !strings.HasPrefix(image, "paas.local/"), PlainHTTPRegistry: plain, Env: env,
@@ -121,4 +126,37 @@ func (s *Server) runJob(ctx context.Context, svc *store.Service, trigger string,
 	}
 	go exec()
 	return run, nil
+}
+
+// stopJobs stops the running jobs of a service that is about to be deleted. What
+// this misses (a job still pulling its image, a node that is offline) the
+// heartbeat of the node reports later, see stopUnknownJobs.
+func (s *Server) stopJobs(ctx context.Context, serviceID string) {
+	runs, err := s.store.JobRuns(ctx, serviceID, 100)
+	if err != nil {
+		slog.Warn("stop jobs", "service", serviceID, "err", err)
+		return
+	}
+	for _, run := range runs {
+		if run.Status != "running" || run.NodeID == nil {
+			continue
+		}
+		var rep proto.GenericReply
+		if err := s.requestAgent(ctx, *run.NodeID, proto.CmdStop, proto.StopRequest{ContainerID: run.ContainerID, GraceSec: 5}, &rep, time.Minute); err != nil {
+			slog.Warn("stop job", "container", run.ContainerID, "err", err)
+		}
+	}
+}
+
+// stopUnknownJobs stops the jobs a node still runs for services that were deleted.
+func (s *Server) stopUnknownJobs(ctx context.Context, nodeID string, running map[string]string) {
+	for runID, containerID := range running {
+		if _, err := s.store.JobRunByID(ctx, runID); !errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		slog.Info("stopping the job of a deleted service", "container", containerID, "node", nodeID)
+		go func() {
+			_ = s.requestAgent(context.Background(), nodeID, proto.CmdStop, proto.StopRequest{ContainerID: containerID, GraceSec: 5}, &proto.GenericReply{}, time.Minute)
+		}()
+	}
 }

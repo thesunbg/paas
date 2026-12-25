@@ -21,7 +21,7 @@ func (s *Server) handleGitHubLoginStart(w http.ResponseWriter, r *http.Request) 
 		http.Redirect(w, r, withQuery("/#/login", "github_error", err.Error()), http.StatusFound)
 		return
 	}
-	st, err := s.signState(r.Context(), ghState{Kind: "login"})
+	st, err := s.browserState(w, r, ghState{Kind: "login"})
 	if err != nil {
 		http.Redirect(w, r, withQuery("/#/login", "github_error", err.Error()), http.StatusFound)
 		return
@@ -36,7 +36,7 @@ func (s *Server) handleGitHubLinkStart(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, withQuery("/#/settings/security", "github_error", err.Error()), http.StatusFound)
 		return
 	}
-	st, err := s.signState(r.Context(), ghState{Kind: "link", UserID: currentUser(r).ID})
+	st, err := s.browserState(w, r, ghState{Kind: "link", UserID: currentUser(r).ID})
 	if err != nil {
 		http.Redirect(w, r, withQuery("/#/settings/security", "github_error", err.Error()), http.StatusFound)
 		return
@@ -58,6 +58,10 @@ func (s *Server) finishGitHubLink(w http.ResponseWriter, r *http.Request, st *gh
 	fail := func(msg string) {
 		http.Redirect(w, r, withQuery("/#/settings/security", "github_error", msg), http.StatusFound)
 	}
+	if u := s.sessionUser(r); u == nil || u.ID != st.UserID {
+		fail("sign in to the account you want to connect, then try again")
+		return
+	}
 	gu, err := s.githubUserFromCode(r)
 	if err != nil {
 		fail(err.Error())
@@ -71,6 +75,7 @@ func (s *Server) finishGitHubLink(w http.ResponseWriter, r *http.Request, st *gh
 		fail(err.Error())
 		return
 	}
+	s.verifyOwnEmail(ctx, st.UserID, gu.Email)
 	http.Redirect(w, r, "/#/settings/security?github=linked", http.StatusFound)
 }
 
@@ -88,6 +93,11 @@ func (s *Server) finishGitHubLogin(w http.ResponseWriter, r *http.Request, _ *gh
 	if errors.Is(err, store.ErrNotFound) && gu.Email != "" {
 		// GitHub only exposes verified addresses here, so the account can be linked by email.
 		if byEmail, err2 := s.store.UserByEmail(ctx, gu.Email); err2 == nil {
+			if !byEmail.EmailVerified {
+				// Whoever registered it never proved to own the address: only its password opens it.
+				fail("an account with " + gu.Email + " already exists: sign in with your password and connect GitHub under Settings → Security. If you did not create it, ask an administrator")
+				return
+			}
 			if err := s.store.LinkGitHub(ctx, byEmail.ID, gu.ID, gu.Login); err != nil {
 				fail(err.Error())
 				return
@@ -168,6 +178,9 @@ func (s *Server) signupWithGitHub(r *http.Request, id int64, login, name, email 
 	release := s.store.AdvisoryLock(ctx, "register")
 	defer release()
 	u, err := s.createUser(r, credentialsInput{Email: email, Name: firstNonEmpty(name, login), Password: util.RandomToken(24)}, false)
+	if err == nil {
+		err = s.store.VerifyEmail(ctx, u.ID)
+	}
 	if err != nil {
 		if store.IsUniqueViolation(err) {
 			return nil, errors.New("an account with this email already exists; sign in with your password and connect GitHub in Settings")

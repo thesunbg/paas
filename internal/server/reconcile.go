@@ -76,6 +76,7 @@ func (s *Server) handleHeartbeat(m *nats.Msg, hb *proto.Heartbeat) {
 		if _, err := s.store.FailLostJobs(ctx, hb.NodeID, hb.Jobs); err != nil {
 			slog.Warn("fail lost jobs", "node", hb.NodeID, "err", err)
 		}
+		s.stopUnknownJobs(ctx, hb.NodeID, hb.JobContainers)
 	}
 	reported := map[string]bool{}
 	changed := false

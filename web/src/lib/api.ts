@@ -17,6 +17,7 @@ export interface User {
   is_admin: boolean;
   totp_enabled?: boolean;
   github_login?: string;
+  email_verified?: boolean;
   created_at: string;
 }
 
@@ -1488,7 +1489,7 @@ export interface OIDCIdentity {
 export const api = {
   users: () => get<UserSummary[]>('/users'),
   createUser: (u: { email: string; name?: string; password?: string; is_admin?: boolean }) => post<{ user: User; password?: string }>('/users', u),
-  updateUser: (id: string, u: { name?: string; is_admin?: boolean; password?: string; reset_password?: boolean; disable_2fa?: boolean }) =>
+  updateUser: (id: string, u: { name?: string; is_admin?: boolean; password?: string; reset_password?: boolean; disable_2fa?: boolean; verify_email?: boolean }) =>
     patch<{ user: User; password?: string }>(`/users/${e(id)}`, u),
   deleteUser: (id: string) => del(`/users/${e(id)}`),
   unlinkMyGitHub: () => del('/me/github'),
@@ -1538,7 +1539,8 @@ export const api = {
   teams: () => get<Team[]>('/teams'),
   createTeam: (name: string) => post<Team>('/teams', { name }),
   members: (team: string) => get<Member[] | null>(`/teams/${e(team)}/members`),
-  addMember: (team: string, email: string, role: Role) => post<AddMemberResponse>(`/teams/${e(team)}/members`, { email, role }),
+  addMember: (team: string, email: string, role: Role, allowUnverified = false) =>
+    post<AddMemberResponse>(`/teams/${e(team)}/members`, { email, role, allow_unverified: allowUnverified }),
   removeMember: (team: string, user: string) => del(`/teams/${e(team)}/members/${e(user)}`),
   teamQuota: (team: string) => get<TeamQuotaStatus>(`/teams/${e(team)}/quota`),
   /** Replaces the team's override (administrators); keys left out use the default. */

@@ -628,6 +628,7 @@ func (s *Server) deleteService(ctx context.Context, svc *store.Service) error {
 		}
 	}
 	s.stopService(ctx, svc)
+	s.stopJobs(ctx, svc.ID)
 	deps, _ := s.store.DeploymentsForService(ctx, svc.ID, 1000)
 	var paths []string
 	for _, d := range deps {

@@ -8,23 +8,25 @@ import (
 )
 
 type User struct {
-	ID           string    `json:"id"`
-	Email        string    `json:"email"`
-	Name         string    `json:"name"`
-	PasswordHash string    `json:"-"`
-	IsAdmin      bool      `json:"is_admin"`
-	TOTPEnabled  bool      `json:"totp_enabled"`
-	TOTPSecret   string    `json:"-"`
-	GitHubID     int64     `json:"-"`
-	GitHubLogin  string    `json:"github_login,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID           string `json:"id"`
+	Email        string `json:"email"`
+	Name         string `json:"name"`
+	PasswordHash string `json:"-"`
+	IsAdmin      bool   `json:"is_admin"`
+	TOTPEnabled  bool   `json:"totp_enabled"`
+	TOTPSecret   string `json:"-"`
+	GitHubID     int64  `json:"-"`
+	GitHubLogin  string `json:"github_login,omitempty"`
+	// EmailVerified: the holder has proven to own Email (see migration 036).
+	EmailVerified bool      `json:"email_verified"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
-const userCols = `id, email, name, password_hash, is_admin, totp_enabled, totp_secret_enc, COALESCE(github_id, 0), COALESCE(github_login, ''), created_at`
+const userCols = `id, email, name, password_hash, is_admin, totp_enabled, totp_secret_enc, COALESCE(github_id, 0), COALESCE(github_login, ''), email_verified, created_at`
 
 func scanUser(row pgx.Row) (*User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.IsAdmin, &u.TOTPEnabled, &u.TOTPSecret, &u.GitHubID, &u.GitHubLogin, &u.CreatedAt)
+	err := row.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.IsAdmin, &u.TOTPEnabled, &u.TOTPSecret, &u.GitHubID, &u.GitHubLogin, &u.EmailVerified, &u.CreatedAt)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -54,6 +56,39 @@ func (s *Store) UpdatePassword(ctx context.Context, id, hash string) error {
 	return err
 }
 
+// VerifyEmail records that the account's holder owns its email address.
+func (s *Store) VerifyEmail(ctx context.Context, id string) error {
+	_, err := s.q(ctx).Exec(ctx, `UPDATE users SET email_verified=true WHERE id=$1`, id)
+	return err
+}
+
+// ClaimUser gives an account to the proven owner of its email address: everything
+// that let whoever registered it sign in goes (password, second factor, sessions, API
+// tokens, linked identities), and the address counts as verified.
+func (s *Store) ClaimUser(ctx context.Context, id, passwordHash string) error {
+	return pgx.BeginFunc(ctx, s.q(ctx), func(tx pgx.Tx) error {
+		for _, q := range []string{
+			`DELETE FROM sessions WHERE user_id=$1`,
+			`DELETE FROM api_tokens WHERE user_id=$1`,
+			`DELETE FROM oidc_identities WHERE user_id=$1`,
+			`DELETE FROM oidc_logins WHERE link_user_id=$1`,
+		} {
+			if _, err := tx.Exec(ctx, q, id); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, `UPDATE users SET password_hash=$2, totp_secret_enc='', totp_enabled=false,
+			github_id=NULL, github_login=NULL, email_verified=true WHERE id=$1`, id, passwordHash)
+		return err
+	})
+}
+
+// DeleteAllSessions signs everyone out of the dashboard (API tokens stay).
+func (s *Store) DeleteAllSessions(ctx context.Context) error {
+	_, err := s.q(ctx).Exec(ctx, `DELETE FROM sessions`)
+	return err
+}
+
 // Sessions.
 
 func (s *Store) CreateSession(ctx context.Context, tokenHash, userID string, expires time.Time) error {
@@ -62,7 +97,7 @@ func (s *Store) CreateSession(ctx context.Context, tokenHash, userID string, exp
 }
 
 func (s *Store) UserBySession(ctx context.Context, tokenHash string) (*User, error) {
-	return scanUser(s.q(ctx).QueryRow(ctx, `SELECT u.id, u.email, u.name, u.password_hash, u.is_admin, u.totp_enabled, u.totp_secret_enc, COALESCE(u.github_id, 0), COALESCE(u.github_login, ''), u.created_at
+	return scanUser(s.q(ctx).QueryRow(ctx, `SELECT u.id, u.email, u.name, u.password_hash, u.is_admin, u.totp_enabled, u.totp_secret_enc, COALESCE(u.github_id, 0), COALESCE(u.github_login, ''), u.email_verified, u.created_at
 		FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at > now()`, tokenHash))
 }
 
@@ -127,7 +162,7 @@ func (s *Store) DeleteAPIToken(ctx context.Context, userID, id string) error {
 func (s *Store) UserByAPIToken(ctx context.Context, tokenHash string) (*User, error) {
 	u, err := scanUser(s.q(ctx).QueryRow(ctx, `UPDATE api_tokens t SET last_used_at=now() FROM users u
 		WHERE t.token_hash=$1 AND u.id=t.user_id
-		RETURNING u.id, u.email, u.name, u.password_hash, u.is_admin, u.totp_enabled, u.totp_secret_enc, COALESCE(u.github_id, 0), COALESCE(u.github_login, ''), u.created_at`, tokenHash))
+		RETURNING u.id, u.email, u.name, u.password_hash, u.is_admin, u.totp_enabled, u.totp_secret_enc, COALESCE(u.github_id, 0), COALESCE(u.github_login, ''), u.email_verified, u.created_at`, tokenHash))
 	return u, err
 }
 
@@ -259,7 +294,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]UserSummary, error) {
 	out := []UserSummary{}
 	for rows.Next() {
 		var u UserSummary
-		if err := rows.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.IsAdmin, &u.TOTPEnabled, &u.TOTPSecret, &u.GitHubID, &u.GitHubLogin, &u.CreatedAt, &u.Teams); err != nil {
+		if err := rows.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.IsAdmin, &u.TOTPEnabled, &u.TOTPSecret, &u.GitHubID, &u.GitHubLogin, &u.EmailVerified, &u.CreatedAt, &u.Teams); err != nil {
 			return nil, err
 		}
 		out = append(out, u)

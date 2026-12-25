@@ -30,7 +30,7 @@ AI agents can also use the [MCP endpoint](MCP.md) at `POST /mcp` (same API token
 | Method | Path | Body |
 |---|---|---|
 | GET/POST | `/teams` | `{name}` |
-| GET/POST | `/teams/{team}/members` | `{email, role}` (role: admin, developer, viewer). Unknown emails get an account; the response contains `temporary_password` |
+| GET/POST | `/teams/{team}/members` | `{email, role}` (role: admin, developer, viewer). Unknown emails get an account; the response contains `temporary_password`. 409 with `code: "email_unverified"` when the account exists but its holder never proved to own the address: check with them, then repeat with `allow_unverified: true` |
 | DELETE | `/teams/{team}/members/{user}` | |
 | GET/POST | `/teams/{team}/projects` | `{name}`. GET items include `services`, `running`, `databases` counts |
 | GET | `/teams/{team}/git-credentials` | viewer+. `{credentials: [{id, provider, host, username, name, created_at, updated_at}], providers}`; tokens are never returned |
@@ -245,7 +245,7 @@ Pull / merge requests from forks never get previews. Bitbucket pushes carry no f
 |---|---|---|
 | GET | `/api/v1/users` | All accounts with team counts |
 | POST | `/api/v1/users` | `{email, name?, password?, is_admin?}`; without a password one is generated and returned once |
-| PATCH | `/api/v1/users/{id}` | `{name?, is_admin?, password?, reset_password?, disable_2fa?}` |
+| PATCH | `/api/v1/users/{id}` | `{name?, is_admin?, password?, reset_password?, disable_2fa?, verify_email?}`; `verify_email` confirms that the account belongs to the owner of its address |
 | DELETE | `/api/v1/users/{id}` | |
 
 ## Sign in with GitHub
@@ -278,7 +278,9 @@ refetched on key rotation), `iss`, `aud`, `azp`, `exp` and `nonce` are checked.
 Which account an identity signs in to: a linked identity (provider + `sub`) signs in to its account.
 Otherwise the provider must report `email_verified: true`; an existing account with that email is
 linked automatically only when the domain is in `trusted_domains` and the account is not an
-administrator — anything else must be linked from a signed-in session. Unknown users get an account
+administrator — anything else must be linked from a signed-in session. If nobody had proven to own
+the address of that account (`email_verified: false`: it was made with open sign-up), the link hands
+it over: its password, 2FA, sessions, API tokens and linked accounts are removed first. Unknown users get an account
 only with `auto_provision` (added to `default_team_id` with `default_role`). `allowed_domains` limits
 every sign-in to verified emails in those domains. `group_roles` sets team roles from the groups claim
 at each sign-in (highest role wins; owners untouched; memberships are not removed). `skip_totp`
@@ -376,7 +378,7 @@ their GitHub accounts/organizations and pick repositories from a list.
 | GET | `/api/v1/github/app/callback` | GitHub redirects here after creating the app (stores its keys encrypted) |
 | DELETE | `/api/v1/github/app` | Admin. Forget the app and the installations linked to it (teams connect their GitHub accounts again to the next app); delete the app on GitHub too |
 | GET | `/api/v1/teams/{team}/github` | Connected installations and a signed `install_url` |
-| GET | `/api/v1/github/installed` | GitHub redirects here after installing; the OAuth code proves the user can access the installation |
+| GET | `/api/v1/github/installed` | GitHub redirects here after installing. Accepted only in the browser and session that asked for `install_url`, from the owner of the GitHub account or an administrator of every repository of the installation; an installation of another team must be disconnected there first |
 | GET | `/api/v1/teams/{team}/github/repos` | Repositories granted to the team's installations |
 | GET | `/api/v1/teams/{team}/github/branches?installation_id=&repo=owner/name` | Branches |
 | DELETE | `/api/v1/teams/{team}/github/installations/{id}` | Team admin. Unlink |
@@ -389,7 +391,7 @@ receives pushes and pull requests through the app webhook (no per-repository web
 ## Advanced features
 
 ### Service fields (create / PATCH)
-- `"type": "cron"` with `"schedule": "*/15 * * * *"` (UTC, 5 fields or `@daily`/`@hourly`…), `"job_timeout_sec": 3600`, `"command": [...]`. Cron services get no domain and no replicas.
+- `"type": "cron"` with `"schedule": "*/15 * * * *"` (UTC, 5 fields or `@daily`/`@hourly`…), `"job_timeout_sec": 3600` (at most 43200), `"command": [...]`. Cron services get no domain and no replicas.
 - `"previews": true` — every pull request targeting the service branch gets its own service (`<slug>-pr-<n>`, URL `<slug>-pr-<n>-<project>.<base>`), sleeping when idle, deleted when the PR closes. Needs the webhook with pull / merge request events (GitHub, GitLab, Gitea / Forgejo or Bitbucket).
 - `"autoscale": {"enabled": true, "min": 1, "max": 5, "target_cpu_percent": 70, "target_rps": 50}`.
 - `GET /services/{id}` additionally returns `previews` (list of services with `parent_id`/`preview_pr`) and `next_run` (cron).
