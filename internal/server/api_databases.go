@@ -238,7 +238,14 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "database is not ready")
 		return
 	}
-	b, err := s.backupDatabase(context.WithoutCancel(r.Context()), db)
+	ctx := context.WithoutCancel(r.Context())
+	release, err := s.startDump(ctx, db, false)
+	if err != nil {
+		writeError(w, 409, err.Error())
+		return
+	}
+	defer release()
+	b, err := s.dumpDatabase(ctx, db)
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return
@@ -246,13 +253,21 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, b)
 }
 
+// refuseReadOnly answers a request that would load data into a database over its quota.
+func refuseReadOnly(w http.ResponseWriter, db *store.Database) bool {
+	if db.Options.ReadOnly {
+		writeError(w, 409, "the database is over its storage quota and read-only: delete data or ask for a larger quota first")
+	}
+	return db.Options.ReadOnly
+}
+
 func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	db, p := s.databaseFor(w, r, "admin")
 	if db == nil {
 		return
 	}
-	if db.Status == "upgrading" {
-		writeError(w, 409, "the database is being upgraded")
+	if dbBusy(db) {
+		writeError(w, 409, "the database is not ready")
 		return
 	}
 	b, err := s.store.BackupByID(r.Context(), r.PathValue("backup"))
@@ -264,6 +279,15 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "base backups are restored with point-in-time recovery")
 		return
 	}
+	if refuseReadOnly(w, db) {
+		return
+	}
+	unlock, ok := s.tryLock(dumpLock(db.ID))
+	if !ok {
+		writeError(w, 409, errBackupRunning.Error())
+		return
+	}
+	defer unlock()
 	if err := s.restoreBackup(context.WithoutCancel(r.Context()), db, b, false); err != nil {
 		writeError(w, 500, err.Error())
 		return

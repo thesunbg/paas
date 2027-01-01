@@ -36,9 +36,14 @@ type entry struct {
 }
 
 type table struct {
-	version int64
-	hosts   map[string]*entry
+	version   int64
+	epoch     string
+	generated time.Time
+	hosts     map[string]*entry
 }
+
+// maxClockSkew is tolerated between the clocks of two control planes.
+const maxClockSkew = 10 * time.Second
 
 type Proxy struct {
 	cfg       config.Proxy
@@ -81,8 +86,15 @@ func New(cfg config.Proxy, nc *nats.Conn) *Proxy {
 	p.dbHost.Store("")
 	if cfg.DashboardUpstream != "" {
 		u := &url.URL{Scheme: "http", Host: cfg.DashboardUpstream}
-		p.dashboard = httputil.NewSingleHostReverseProxy(u)
-		p.dashboard.Transport = p.transport
+		p.dashboard = &httputil.ReverseProxy{Transport: p.transport, Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(u)
+			pr.Out.Host = pr.In.Host
+			pr.SetXForwarded()
+			// TLS may end at a load balancer in front of this proxy.
+			if pr.In.TLS == nil && pr.In.Header.Get("X-Forwarded-Proto") == "https" {
+				pr.Out.Header.Set("X-Forwarded-Proto", "https")
+			}
+		}}
 		p.dashboard.FlushInterval = -1 // stream SSE immediately
 	}
 	return p
@@ -91,10 +103,16 @@ func New(cfg config.Proxy, nc *nats.Conn) *Proxy {
 // SetRoutes swaps the routing table (used directly in tests).
 func (p *Proxy) SetRoutes(t *model.RouteTable) {
 	cur := p.table.Load()
-	if cur != nil && t.Version != 0 && t.Version < cur.version {
-		return
+	if cur != nil && t.Version != 0 {
+		// Versions count within one control-plane process; after a restart they start again.
+		if t.Epoch == cur.epoch && t.Version < cur.version {
+			return
+		}
+		if t.Epoch != cur.epoch && t.Generated.Before(cur.generated.Add(-maxClockSkew)) {
+			return
+		}
 	}
-	nt := &table{version: t.Version, hosts: make(map[string]*entry, len(t.Routes))}
+	nt := &table{version: t.Version, epoch: t.Epoch, generated: t.Generated, hosts: make(map[string]*entry, len(t.Routes))}
 	for _, r := range t.Routes {
 		e := &entry{route: r}
 		if old, ok := cur.hosts[r.Host]; ok {
@@ -298,6 +316,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if p.dashboard == nil {
 			errorPage(sw, http.StatusBadGateway, "Dashboard unavailable", "")
 			return
+		}
+		if r.TLS != nil {
+			sw.Header().Set("Strict-Transport-Security", "max-age=2592000")
 		}
 		p.dashboard.ServeHTTP(sw, r)
 	case "static":

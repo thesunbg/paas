@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/thesunbg/paas/internal/databases"
@@ -53,6 +55,32 @@ func (s *Server) studioKey(ctx context.Context) (string, error) {
 	return s.box.Decrypt(enc)
 }
 
+// rotateStudioKey replaces the key that edge nodes hold for every studio, and brings
+// the running studios to the new one. Called when an edge node leaves the cluster.
+func (s *Server) rotateStudioKey(ctx context.Context) error {
+	if err := s.store.SetSetting(ctx, settingStudioKey, s.box.MustEncrypt(util.RandomToken(32))); err != nil {
+		return err
+	}
+	s.publishRoutes(ctx)
+	svcs, err := s.store.AllServices(ctx)
+	if err != nil {
+		return err
+	}
+	for _, sv := range svcs {
+		if sv.Spec.Role != roleStudio {
+			continue
+		}
+		p, err := s.store.ProjectByID(ctx, sv.ProjectID)
+		if err == nil {
+			_, err = s.ensureStudio(ctx, p)
+		}
+		if err != nil {
+			slog.Warn("studio key rotation", "service", sv.ID, "err", err)
+		}
+	}
+	return nil
+}
+
 // studioSecret derives a per-studio secret (gate key or dbweb token).
 func studioSecret(key, purpose, serviceID string) string {
 	mac := hmac.New(sha256.New, []byte(key))
@@ -60,9 +88,10 @@ func studioSecret(key, purpose, serviceID string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// studioGate is the route gate of a studio service.
-func studioGate(key, serviceID string) *model.RouteGate {
-	return &model.RouteGate{Key: studioSecret(key, "gate", serviceID), Header: studioTokenHeader, Value: studioSecret(key, "embed", serviceID)}
+// studioGate is the route gate of a studio service. The team's access epoch is part
+// of its key: sessions end when someone leaves the team or changes role.
+func studioGate(key, serviceID string, epoch int64) *model.RouteGate {
+	return &model.RouteGate{Key: studioSecret(key, "gate|"+strconv.FormatInt(epoch, 10), serviceID), Header: studioTokenHeader, Value: studioSecret(key, "embed", serviceID)}
 }
 
 // studioHost is dbweb--<project>.<base>: no generated service domain
@@ -257,12 +286,17 @@ func (s *Server) handleStudio(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 500, err.Error())
 			return
 		}
+		epochs, err := s.store.ServiceAccessEpochs(ctx, roleStudio)
+		if err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
 		host := s.studioHost(p)
 		u := url.URL{Scheme: "http", Host: host, Path: "/"}
 		if s.tlsAtEdge() {
 			u.Scheme = "https"
 		}
-		u.RawQuery = url.Values{proxy.GateTicketParam: {proxy.GateTicket(studioGate(key, svc.ID).Key, host, time.Now())}}.Encode()
+		u.RawQuery = url.Values{proxy.GateTicketParam: {proxy.GateTicket(studioGate(key, svc.ID, epochs[svc.ID]).Key, host, time.Now())}}.Encode()
 		if in.DatabaseID != "" {
 			u.Fragment = "connection=paas-" + in.DatabaseID
 		}

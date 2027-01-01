@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -199,10 +198,8 @@ func cmdNodeAdd(args []string) error {
 	if err != nil {
 		return err
 	}
-	if u, err := url.Parse(cfg.Server); err == nil && u.Scheme != "https" {
-		if ip := net.ParseIP(u.Hostname()); u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
-			return fmt.Errorf("%s is not https: the SSH credentials would travel in clear text", cfg.Server)
-		}
+	if err := checkTransport(cfg.Server); err != nil {
+		return err
 	}
 	var hk struct {
 		Fingerprint  string `json:"fingerprint"`
@@ -469,7 +466,8 @@ func cmdInstallSSH(args []string) error {
 paas is installed.
   Dashboard: %s
   Next steps:
-    1. Open the dashboard and create the administrator account (the first account becomes the administrator).
+    1. Open the dashboard and create the administrator account with the setup token
+       that the installer printed above (on the server: sudo cat /var/lib/paas/setup-token).
     2. paas login --server %s
     3. Add nodes: Nodes > Add node > Install over SSH, or: paas node add root@<ip> --roles worker
 `, dashURL, dashURL)

@@ -69,6 +69,15 @@
       toast.error(errorMessage(e));
     }
   }
+  async function verifyEmail(u: UserSummary) {
+    if (!(await confirmDialog({ title: t('Confirm address'), message: t('Confirm that the account {email} belongs to the owner of that address? If you did not create it, reset its password first.', { email: u.email }), confirmLabel: t('Confirm') }))) return;
+    try {
+      await api.updateUser(u.id, { verify_email: true });
+      await load();
+    } catch (e) {
+      toast.error(errorMessage(e));
+    }
+  }
   async function disable2FA(u: UserSummary) {
     if (!(await confirmDialog({ title: t('Turn off two-factor auth'), message: t('Turn off two-factor authentication for {email}?', { email: u.email }), confirmLabel: t('Turn off'), danger: true }))) return;
     try {
@@ -134,7 +143,7 @@
                 <td>
                   <b>{u.name}</b>{#if u.id === session.me?.user.id} <span class="faint small">{t('(you)')}</span>{/if}
                   {#if u.is_admin}<span class="badge">{t('admin')}</span>{/if}
-                  <div class="small muted">{u.email}</div>
+                  <div class="small muted">{u.email}{#if !u.email_verified} · {t('address not confirmed')}{/if}</div>
                 </td>
                 <td class="small">
                   {t('password')}{#if u.github_login} · GitHub <a href={`https://github.com/${u.github_login}`} target="_blank" rel="noreferrer">{u.github_login}</a>{/if}{#if u.totp_enabled} · 2FA{/if}
@@ -146,6 +155,7 @@
                     <div class="acts">
                     <button class="sm" onclick={() => toggleAdmin(u)}>{u.is_admin ? t('Remove admin') : t('Make admin')}</button>
                     <button class="sm" onclick={() => resetPassword(u)}>{t('Reset password')}</button>
+                    {#if !u.email_verified}<button class="sm" onclick={() => verifyEmail(u)}>{t('Confirm address')}</button>{/if}
                     {#if u.totp_enabled}<button class="sm" onclick={() => disable2FA(u)}>{t('Turn off 2FA')}</button>{/if}
                     <button class="sm danger" onclick={() => remove(u)}>{t('Delete')}</button>
                     </div>

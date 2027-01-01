@@ -279,5 +279,6 @@
   "copies": "bản sao",
   "Delete": "Xoá",
   "Created at": "Tạo lúc",
-  "enabled": "đã bật"
+  "enabled": "đã bật",
+  "Installed without a public address: press Publish on the service when you are ready to set it up, so that nobody else gets there first.": "Được cài mà chưa có địa chỉ công khai: hãy bấm Công khai trên dịch vụ khi bạn sẵn sàng thiết lập, để không ai vào trước bạn."
 }

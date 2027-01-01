@@ -5,6 +5,7 @@
   import { navigate, href } from '../../lib/router.svelte';
   import { toast } from '../../lib/toast.svelte';
   import { t } from '../../lib/i18n.svelte';
+  import { confirmDialog } from '../../lib/confirm.svelte';
   import ErrorMsg from '../../components/ErrorMsg.svelte';
   import CopyField from '../../components/CopyField.svelte';
   import Secret from '../../components/Secret.svelte';
@@ -81,6 +82,38 @@
 
   let saving = $state(false);
   let error = $state('');
+
+  let rotating = $state(false);
+
+  async function rotateSecret() {
+    const ok = await confirmDialog({
+      title: t('New webhook secret'),
+      message: t('The current secret stops working at once: pushes do not deploy until you paste the new one into the webhook of the repository.'),
+      confirmLabel: t('Create a new secret'),
+      danger: true,
+    });
+    if (!ok) return;
+    rotating = true;
+    try {
+      await api.rotateWebhookSecret(s0.id);
+      toast.success(t('New webhook secret created'));
+      await reload();
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      rotating = false;
+    }
+  }
+
+  // The server drops a stored token when the repository moves to another host.
+  function origin(u: string): string {
+    try {
+      return new URL(u.trim()).origin;
+    } catch {
+      return '';
+    }
+  }
+  const tokenDropped = $derived(!!detail.service.has_git_token && !gitToken && origin(repo) !== origin(s0.source.repo ?? ''));
 
   function presetOf(r: Resources, list: Size[]): string {
     return list.find((x) => x.memory_limit_mb === r.memory_limit_mb && x.cpu_limit_millis === r.cpu_limit_millis)?.name ?? 'custom';
@@ -267,6 +300,7 @@
             <input type="password" class="mono" bind:value={gitToken} placeholder={detail.service.has_git_token ? t('•••••••• (set — leave blank to keep)') : t('not set')} autocomplete="off" disabled={clearToken} />
             <span class="hint">{t('Optional when the team has a credential for this host (Settings →')} <a href={href('/settings/git')}>{t('Git hosts')}</a>).</span>
           </label>
+          {#if tokenDropped}<p class="hint">{t('The stored token belongs to the previous host and will be removed; enter one for the new host if it needs it.')}</p>{/if}
           {#if detail.service.has_git_token}<label class="check small"><input type="checkbox" bind:checked={clearToken} />{t('Remove the stored token')}</label>{/if}
           {/if}
           <label class="check small"><input type="checkbox" bind:checked={autoDeploy} />{t('Deploy automatically on push')}</label>
@@ -458,6 +492,12 @@
         <div class="card-body stack">
           <div class="field"><span>{provider === 'gitlab' ? 'URL' : provider === 'bitbucket' ? 'URL' : 'Payload URL'}</span><CopyField value={detail.webhook_url} label="Webhook URL" /></div>
           <div class="field"><span>{provider === 'gitlab' ? 'Secret token' : 'Secret'}</span><Secret value={detail.webhook_secret} /></div>
+          {#if canEdit}
+            <div class="row">
+              <button type="button" class="sm" onclick={rotateSecret} disabled={rotating}>{#if rotating}<span class="spinner"></span>{/if}{t('New secret')}</button>
+              <span class="hint">{t('Do this after someone who could see it leaves the team.')}</span>
+            </div>
+          {/if}
           <ol class="howto small muted">
             {#if provider === 'gitlab'}
               <li>{t('Open your project on GitLab →')} <b>Settings</b> → <b>Webhooks</b> → <b>Add new webhook</b>.</li>

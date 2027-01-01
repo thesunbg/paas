@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/thesunbg/paas/internal/store"
+	"github.com/thesunbg/paas/internal/util"
 )
 
 // Git hosts other than the GitHub App: GitLab (gitlab.com or self-hosted),
@@ -193,7 +194,28 @@ func (s *Server) handleServiceWebhook(w http.ResponseWriter, r *http.Request) {
 	if svc == nil {
 		return
 	}
-	provider := s.gitProviderOf(r.Context(), svc, p.TeamID)
+	s.writeWebhook(w, r, svc, p.TeamID)
+}
+
+// POST /api/v1/services/{id}/webhook/rotate: a new secret; deliveries signed with the old
+// one are refused from now on.
+func (s *Server) handleRotateWebhookSecret(w http.ResponseWriter, r *http.Request) {
+	svc, p := s.serviceFor(w, r, "developer")
+	if svc == nil {
+		return
+	}
+	svc.WebhookSecret = util.RandomToken(20)
+	if err := s.store.SetWebhookSecret(r.Context(), svc.ID, svc.WebhookSecret); err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	u := currentUser(r)
+	s.store.Audit(r.Context(), &u.ID, &p.TeamID, "service.webhook_rotate", svc.Slug)
+	s.writeWebhook(w, r, svc, p.TeamID)
+}
+
+func (s *Server) writeWebhook(w http.ResponseWriter, r *http.Request, svc *store.Service, teamID string) {
+	provider := s.gitProviderOf(r.Context(), svc, teamID)
 	urls := map[string]string{}
 	for _, pv := range gitProviders {
 		urls[pv] = s.webhookURL(svc, pv)
@@ -351,6 +373,9 @@ func (s *Server) handleGitLabWebhook(w http.ResponseWriter, r *http.Request) {
 		if fork {
 			ignored(w, "merge requests from forks do not get previews")
 			return
+		}
+		if ev.PullRequest.Head.Repo.CloneURL == "" {
+			ev.PullRequest.Head.Repo.CloneURL = svc.Source.Repo // same project, checked above
 		}
 		s.handlePullRequestEvent(w, r, svc, ev)
 	default:
@@ -532,6 +557,7 @@ func (s *Server) handleBitbucketWebhook(w http.ResponseWriter, r *http.Request) 
 			ignored(w, "pull requests from forks do not get previews")
 			return
 		}
+		ev.PullRequest.Head.Repo.CloneURL = svc.Source.Repo // same repository, checked above
 		s.handlePullRequestEvent(w, r, svc, ev)
 	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored", "event": key})
@@ -695,4 +721,14 @@ func (s *Server) reportProviderStatus(ctx context.Context, svc *store.Service, s
 			slog.Debug("commit status", "service", svc.Slug, "err", err)
 		}
 	}()
+}
+
+// repoOrigin is the scheme and host of a repository URL ("" when it has none). A stored
+// token is only ever sent to the origin it was entered for.
+func repoOrigin(repo string) string {
+	u, err := url.Parse(strings.TrimSpace(repo))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Scheme + "://" + u.Host)
 }

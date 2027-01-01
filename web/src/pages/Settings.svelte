@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, errorMessage, type APIToken, type Member, type Role } from '../lib/api';
+  import { api, ApiError, errorMessage, type APIToken, type Member, type Role } from '../lib/api';
   import { session, currentTeam, can } from '../lib/session.svelte';
   import { href } from '../lib/router.svelte';
   import { relTime, absTime } from '../lib/format';
@@ -137,7 +137,19 @@
     inviteBusy = true;
     membersError = '';
     try {
-      const r = await api.addMember(team.id, inviteEmail.trim(), inviteRole);
+      const email = inviteEmail.trim();
+      const tm = team;
+      const r = await api.addMember(tm.id, email, inviteRole).catch(async (err) => {
+        if (!(err instanceof ApiError) || err.data?.code !== 'email_unverified') throw err;
+        const ok = await confirmDialog({
+          title: t('Unconfirmed account'),
+          message: t('An account with the address {email} exists, but nobody has proven that it belongs to the owner of that address. Ask them whether they created it before you give it access to {team}.', { email, team: tm.name }),
+          confirmLabel: t('It is theirs, add it'),
+          danger: true,
+        });
+        return ok ? api.addMember(tm.id, email, inviteRole, true) : null;
+      });
+      if (!r) return;
       invited = { email: r.email, password: r.temporary_password };
       toast.success(t('{email} added as {role}', { email: r.email, role: roleLabels[inviteRole] ?? inviteRole }));
       inviteEmail = '';

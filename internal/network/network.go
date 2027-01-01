@@ -132,7 +132,8 @@ var confTmpl = template.Must(template.New("conf").Parse(`{
       "bridge": "{{.Bridge}}",
       "isGateway": true,
       "ipMasq": false,
-      "hairpinMode": true,
+      "hairpinMode": true,{{if .Isolated}}
+      "portIsolation": true,{{end}}
       "ipam": {
         "type": "host-local",
         "ranges": [[{"subnet": "{{.Subnet}}", "gateway": "{{.Gateway}}"}]],
@@ -173,7 +174,9 @@ func (m *Manager) confList(idx int) ([]byte, error) {
 	var buf bytes.Buffer
 	err := confTmpl.Execute(&buf, map[string]any{
 		"Index": idx, "Bridge": BridgeName(idx), "Subnet": subnet, "Gateway": gw,
-		"IPAMDir": m.ipamDir(),
+		// Builds of different projects share this bridge and never talk to each other.
+		"Isolated": idx == BuildNetIndex,
+		"IPAMDir":  m.ipamDir(),
 	})
 	return buf.Bytes(), err
 }
@@ -352,13 +355,14 @@ func ruleset(base [2]int, node, shared int, resolvers []string) string {
 		fmt.Fprintf(&b, "    iifname \"pn*\" ip daddr { %s } meta l4proto { tcp, udp } th dport 53 accept\n", strings.Join(resolvers, ", "))
 	}
 	b.WriteString("    iifname \"pn*\" ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } ip daddr != @cluster drop\n")
-	// Into a bridge: infrastructure proxies, the same project from another node, shared DB ports; the rest of the cluster is dropped.
+	// Into a bridge: infrastructure proxies, the same project from another node, shared DB ports; everything else is
+	// dropped, also what a neighbour on the host's own network routes here.
 	b.WriteString("    oifname \"pn*\" ip saddr & 0.0.255.192 == 0.0.255.192 ip saddr @cluster accept\n")
 	b.WriteString("    oifname . ip saddr & 0.0.255.192 @same ip saddr @cluster accept\n")
 	if shared > 0 {
 		fmt.Fprintf(&b, "    oifname %q tcp dport { 3306, 5432 } ip saddr @cluster accept\n", BridgeName(shared))
 	}
-	b.WriteString("    oifname \"pn*\" ip saddr @cluster drop\n")
+	b.WriteString("    oifname \"pn*\" drop\n")
 	// Out to the mesh: only towards the same project's /26 on other nodes (or the shared project).
 	fmt.Fprintf(&b, "    iifname . ip daddr & 0.0.255.192 @same oifname %q accept\n", mesh)
 	if shared > 0 {
@@ -477,4 +481,10 @@ func upLoopback(nsPath string) error {
 		return err
 	}
 	return h.LinkSetUp(lo)
+}
+
+// InCluster reports whether ip belongs to the containers or the mesh of the cluster.
+func InCluster(base [2]int, ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && int(v4[0]) == base[0] && int(v4[1]) > base[1] && int(v4[1]) <= base[1]+MaxNodes(base)
 }

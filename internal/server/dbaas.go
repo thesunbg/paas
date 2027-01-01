@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/thesunbg/paas/internal/databases"
 	"github.com/thesunbg/paas/internal/model"
@@ -18,7 +19,8 @@ import (
 
 // External access: a database can be reached from outside the cluster on
 // db.<base domain>:<port>. Every edge proxy listens on the port, enforces the
-// allowlist and terminates TLS (see proxy/tcp.go).
+// allowlist and terminates TLS (see proxy/tcp.go). The port leads to the whole
+// server, so only a database with a server of its own can have one.
 
 func tcpMode(engine string) string {
 	switch engine {
@@ -43,7 +45,7 @@ func (s *Server) tcpRoutes(ctx context.Context, upstreams map[string][]string) [
 	}
 	var out []model.TCPRoute
 	for _, db := range dbs {
-		if db.Options.PublicPort == 0 || db.ServerServiceID == nil {
+		if db.Options.PublicPort == 0 || db.ServerServiceID == nil || db.Mode == "shared" {
 			continue
 		}
 		mode := tcpMode(db.Engine)
@@ -83,15 +85,54 @@ func (s *Server) externalURL(db *store.Database, c databases.Credentials) string
 	return u.String()
 }
 
-func (s *Server) allocatePublicPort(ctx context.Context) (int, error) {
+// portQuarantine: a port that was in use is not given to another team for this
+// long. Clients of the old database go on connecting to it, with their password.
+const portQuarantine = 30 * 24 * time.Hour
+
+// allocatePublicPort picks a free port for db: the one it had before, one that
+// nobody waits behind, one its own team gave back, and only when no other is
+// left the one that has been unused for longest.
+func (s *Server) allocatePublicPort(ctx context.Context, db *store.Database, teamID string) (int, error) {
 	used, err := s.store.UsedPublicPorts(ctx)
 	if err != nil {
 		return 0, err
 	}
+	released, err := s.store.ReleasedPublicPorts(ctx)
+	if err != nil {
+		return 0, err
+	}
+	free := func(p int) bool { return p >= s.cfg.DBPortMin && p <= s.cfg.DBPortMax && !used[p] }
+	quarantined := map[int]bool{}
+	oldest, own := 0, 0
+	for _, r := range released {
+		if !free(r.Port) {
+			continue
+		}
+		if r.DatabaseID == db.ID {
+			return r.Port, nil
+		}
+		if time.Since(r.ReleasedAt) > portQuarantine {
+			continue
+		}
+		quarantined[r.Port] = true
+		if oldest == 0 {
+			oldest = r.Port
+		}
+		if own == 0 && r.TeamID != nil && *r.TeamID == teamID {
+			own = r.Port
+		}
+	}
 	for p := s.cfg.DBPortMin; p <= s.cfg.DBPortMax; p++ {
-		if !used[p] {
+		if free(p) && !quarantined[p] {
 			return p, nil
 		}
+	}
+	if own != 0 {
+		return own, nil
+	}
+	if oldest != 0 {
+		slog.Warn("no unused public database port left: reusing one released recently; widen PAAS_DB_PORT_MIN/MAX", "port", oldest)
+		return oldest, nil
 	}
 	return 0, errors.New("no free public database port; widen PAAS_DB_PORT_MIN/MAX")
 }
@@ -152,6 +193,10 @@ func (s *Server) handleDatabasePublic(w http.ResponseWriter, r *http.Request) {
 	var cidrs []string
 	if in.Enabled {
 		var err error
+		if db.Mode == "shared" {
+			writeError(w, 409, "this database lives on a shared server, which cannot be opened to the internet: upgrade it to a dedicated server first")
+			return
+		}
 		if !s.tlsAtEdge() {
 			writeError(w, 409, "public database access needs HTTPS: set PAAS_TLS / an https PublicURL first")
 			return
@@ -188,7 +233,7 @@ func (s *Server) handleDatabasePublic(w http.ResponseWriter, r *http.Request) {
 		}
 		o.AllowedCIDRs = cidrs
 		if o.PublicPort == 0 {
-			port, err := s.allocatePublicPort(ctx)
+			port, err := s.allocatePublicPort(ctx, db, p.TeamID)
 			if err != nil {
 				portErr = err
 				return err

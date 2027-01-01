@@ -32,6 +32,9 @@ func (s *Server) handleDatabaseImport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 409, "the database is not ready")
 		return
 	}
+	if refuseReadOnly(w, db) {
+		return
+	}
 	c, srv, err := s.dbCreds(r.Context(), db)
 	if err != nil {
 		writeError(w, 500, err.Error())

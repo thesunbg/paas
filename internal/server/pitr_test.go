@@ -120,7 +120,7 @@ func TestShipSpool(t *testing.T) {
 	}
 	_ = in
 	f := newFakePITRAgent(t, s, n.ID)
-	f.spool = "000000010000000000000001\n.000000010000000000000002.tmp\n000000010000000000000003\n"
+	f.spool = "000000010000000000000001\n.000000010000000000000002.tmp\n000000010000000000000003\n../../../other/data/x\nld.so.preload\n"
 	db := &store.Database{ID: "dbid", Name: "db"}
 
 	if stale := s.shipSpool(ctx, db, svc.ID); stale {

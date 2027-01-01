@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/thesunbg/paas/internal/netguard"
 	"io"
 	"log/slog"
 	"net"
@@ -227,6 +228,51 @@ func platformDigest(ctx context.Context, img client.Image) (string, error) {
 	return "", fmt.Errorf("image %s has no manifest for this platform", img.Name())
 }
 
+// registriesDir holds the operator's registry settings (<host>/hosts.toml).
+const registriesDir = "/etc/containerd/certs.d"
+
+// publicOnly keeps pulls of host from connecting to private addresses, also through
+// redirects and token services: tenants name the registry. Registries that the operator
+// configured in registriesDir may be anywhere, and a proxy decides for itself.
+func publicOnly(host string) func(*http.Client) error {
+	return func(c *http.Client) error {
+		t, ok := c.Transport.(*http.Transport)
+		if !ok || host == "" {
+			return nil
+		}
+		if _, err := os.Stat(filepath.Join(registriesDir, host)); err == nil {
+			return nil
+		}
+		if _, err := os.Stat(filepath.Join(registriesDir, "_default")); err == nil {
+			return nil
+		}
+		for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+			if os.Getenv(k) != "" {
+				return nil
+			}
+		}
+		t.DialContext = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
+			h, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			if !netguard.Public(net.ParseIP(h)) {
+				return fmt.Errorf("registry %s resolves to a non-public address (an operator can allow it in %s/%s/hosts.toml)", host, registriesDir, host)
+			}
+			return nil
+		}}).DialContext
+		return nil
+	}
+}
+
+func registryHosts(ctx context.Context) docker.RegistryHosts {
+	return func(host string) ([]docker.RegistryHost, error) {
+		return dockerconfig.ConfigureHosts(ctx, dockerconfig.HostOptions{
+			HostDir: dockerconfig.HostDirFromRoot(registriesDir), UpdateClient: publicOnly(host),
+		})(host)
+	}
+}
+
 func (r *Runtime) resolver(ctx context.Context, plainHost string) remotes.Resolver {
 	if plainHost != "" && !strings.Contains(plainHost, "/") {
 		return docker.NewResolver(docker.ResolverOptions{
@@ -234,13 +280,11 @@ func (r *Runtime) resolver(ctx context.Context, plainHost string) remotes.Resolv
 				if host == plainHost {
 					return docker.ConfigureDefaultRegistries(docker.WithPlainHTTP(docker.MatchAllHosts))(host)
 				}
-				return dockerconfig.ConfigureHosts(ctx, dockerconfig.HostOptions{HostDir: dockerconfig.HostDirFromRoot("/etc/containerd/certs.d")})(host)
+				return registryHosts(ctx)(host)
 			},
 		})
 	}
-	return docker.NewResolver(docker.ResolverOptions{
-		Hosts: dockerconfig.ConfigureHosts(ctx, dockerconfig.HostOptions{HostDir: dockerconfig.HostDirFromRoot("/etc/containerd/certs.d")}),
-	})
+	return docker.NewResolver(docker.ResolverOptions{Hosts: registryHosts(ctx)})
 }
 
 // Push copies a local image to a registry reference.
@@ -437,6 +481,24 @@ func (r *Runtime) runtimeFor(class string) (string, any, error) {
 	return "io.containerd.runc.v2", &options.Options{BinaryName: r.ociBinary}, nil
 }
 
+// volumeDir creates the host directory of a volume and returns it. The kernel
+// follows a symlink in the source of a bind mount, so one is refused here.
+func volumeDir(dataDir, serviceID string, v model.Volume) (string, error) {
+	if !v.ValidName() {
+		return "", fmt.Errorf("invalid volume name %q", v.Name)
+	}
+	host := filepath.Join(dataDir, "volumes", serviceID, v.Name)
+	if err := os.MkdirAll(host, 0o755); err != nil {
+		return "", err
+	}
+	if st, err := os.Lstat(host); err != nil {
+		return "", err
+	} else if !st.IsDir() {
+		return "", fmt.Errorf("volume %q is not a directory on the node", v.Name)
+	}
+	return host, nil
+}
+
 func (r *Runtime) createContainer(ctx context.Context, img client.Image, m *managed) error {
 	req := m.Req
 	dir := r.containerDir(req.ContainerID)
@@ -450,8 +512,8 @@ func (r *Runtime) createContainer(ctx context.Context, img client.Image, m *mana
 	}
 	var volumeDirs []string
 	for _, v := range req.Volumes {
-		host := filepath.Join(r.dataDir, "volumes", req.ServiceID, v.Name)
-		if err := os.MkdirAll(host, 0o755); err != nil {
+		host, err := volumeDir(r.dataDir, req.ServiceID, v)
+		if err != nil {
 			return err
 		}
 		volumeDirs = append(volumeDirs, host)
@@ -556,6 +618,9 @@ func withResources(res model.Resources, qos string, cgroupV2, negOOM bool) oci.S
 			}
 			if qos == model.QoSGuaranteed {
 				lr.Unified["memory.swap.max"] = "0"
+			} else if res.MemoryLimitMB > 0 {
+				// One container must not fill the node's swap.
+				lr.Unified["memory.swap.max"] = strconv.FormatInt(int64(res.MemoryLimitMB)<<20/2, 10)
 			}
 		}
 		adj := 500
@@ -746,7 +811,8 @@ func (r *Runtime) waitHealthy(ctx context.Context, id, ip string, port int, hc m
 		}
 		ok := false
 		if kind == "http" {
-			resp, err := httpc.Get("http://" + addr + hc.Path)
+			// The host is fixed: the path comes from the tenant.
+			resp, err := httpc.Get("http://" + addr + "/" + strings.TrimLeft(hc.Path, "/"))
 			if err == nil {
 				io.Copy(io.Discard, resp.Body)
 				resp.Body.Close()
@@ -1014,6 +1080,38 @@ func (r *Runtime) Evict(ctx context.Context, id string) error {
 	return r.Stop(ctx, id, 5*time.Second)
 }
 
+// OverDisk returns the running containers whose writable layer holds more than limit bytes.
+func (r *Runtime) OverDisk(ctx context.Context, limit int64) map[string]int64 {
+	ctx = r.ctx(ctx)
+	r.mu.Lock()
+	var ids []string
+	for id, m := range r.containers {
+		if m.running && !m.Evicted {
+			ids = append(ids, id)
+		}
+	}
+	r.mu.Unlock()
+	out := map[string]int64{}
+	for _, id := range ids {
+		ctr, err := r.client.LoadContainer(ctx, id)
+		if err != nil {
+			continue
+		}
+		info, err := ctr.Info(ctx, client.WithoutRefreshedMetadata)
+		if err != nil || info.SnapshotKey == "" {
+			continue
+		}
+		u, err := r.client.SnapshotService(info.Snapshotter).Usage(ctx, info.SnapshotKey)
+		if err == nil && u.Size > limit {
+			out[id] = u.Size
+		}
+	}
+	return out
+}
+
+// Running reports whether a container's process runs.
+func (r *Runtime) Running(id string) bool { return r.isRunning(id) }
+
 // Snapshot returns QoS class and memory usage for eviction decisions.
 func (r *Runtime) Snapshot() map[string]struct {
 	QoS   string
@@ -1037,8 +1135,9 @@ func (r *Runtime) Snapshot() map[string]struct {
 	return out
 }
 
-// GCImages removes images with the given prefix that are not in keep and not used by containers.
-func (r *Runtime) GCImages(ctx context.Context, prefix string, keep []string) (int, error) {
+// GCImages removes images with the given prefix, and with pinned those referenced by digest,
+// that are not in keep and not used by containers.
+func (r *Runtime) GCImages(ctx context.Context, prefix string, keep []string, pinned bool) (int, error) {
 	cctx := r.ctx(ctx)
 	keepSet := map[string]bool{}
 	for _, k := range keep {
@@ -1055,7 +1154,7 @@ func (r *Runtime) GCImages(ctx context.Context, prefix string, keep []string) (i
 	}
 	removed := 0
 	for _, img := range imgs {
-		if !strings.HasPrefix(img.Name, prefix) || keepSet[img.Name] {
+		if !strings.HasPrefix(img.Name, prefix) && !(pinned && strings.Contains(img.Name, "@sha256:")) || keepSet[img.Name] {
 			continue
 		}
 		if err := r.client.ImageService().Delete(cctx, img.Name, images.SynchronousDelete()); err == nil {

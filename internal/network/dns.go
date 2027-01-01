@@ -2,6 +2,7 @@ package network
 
 import (
 	"bufio"
+	"errors"
 	"log/slog"
 	"net"
 	"os"
@@ -23,6 +24,41 @@ type DNSServer struct {
 	upstreams []string
 	listening map[string]*dns.Server
 	client    *dns.Client
+
+	flightMu sync.Mutex
+	inflight int            // forwarded queries waiting for an upstream
+	bySource map[string]int // the same, per container
+}
+
+const (
+	maxForwards          = 1024
+	maxForwardsPerSource = 128
+)
+
+// forwardSlot limits the forwarded queries in flight; release it when ok.
+func (s *DNSServer) forwardSlot(addr net.Addr) (release func(), ok bool) {
+	src := ""
+	if addr != nil {
+		src, _, _ = net.SplitHostPort(addr.String())
+	}
+	s.flightMu.Lock()
+	defer s.flightMu.Unlock()
+	if s.inflight >= maxForwards || s.bySource[src] >= maxForwardsPerSource {
+		return nil, false
+	}
+	if s.bySource == nil {
+		s.bySource = map[string]int{}
+	}
+	s.inflight++
+	s.bySource[src]++
+	return func() {
+		s.flightMu.Lock()
+		defer s.flightMu.Unlock()
+		s.inflight--
+		if s.bySource[src]--; s.bySource[src] <= 0 {
+			delete(s.bySource, src)
+		}
+	}, true
 }
 
 func NewDNSServer() *DNSServer {
@@ -82,8 +118,9 @@ func (s *DNSServer) ListenOn(ip string) error {
 		return nil
 	}
 	addr := net.JoinHostPort(ip, "53")
-	udp := &dns.Server{Addr: addr, Net: "udp", Handler: s}
-	tcp := &dns.Server{Addr: addr, Net: "tcp", Handler: s}
+	udp := &dns.Server{Addr: addr, Net: "udp", Handler: s, MsgAcceptFunc: acceptQuery}
+	tcp := &dns.Server{Addr: addr, Net: "tcp", Handler: s, MsgAcceptFunc: acceptQuery,
+		DecorateReader: func(r dns.Reader) dns.Reader { return smallReader{r} }}
 	s.listening[ip] = udp
 	s.mu.Unlock()
 
@@ -92,7 +129,15 @@ func (s *DNSServer) ListenOn(ip string) error {
 	udp.NotifyStartedFunc = func() { started <- struct{}{} }
 	tcp.NotifyStartedFunc = func() { started <- struct{}{} }
 	go func() { errc <- udp.ListenAndServe() }()
-	go func() { errc <- tcp.ListenAndServe() }()
+	go func() {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			errc <- err
+			return
+		}
+		tcp.Listener = &limitListener{Listener: l, open: map[string]int{}}
+		errc <- tcp.ActivateAndServe()
+	}()
 	for i := 0; i < 2; i++ {
 		select {
 		case <-started:
@@ -110,6 +155,82 @@ func (s *DNSServer) ListenOn(ip string) error {
 	}
 	slog.Info("internal dns listening", "addr", addr)
 	return nil
+}
+
+// Limits on what a container may send: a small message can expand to a large one
+// in memory (compressed names), and the server shares its process with the agent.
+const (
+	maxDNSQuery       = 4096
+	maxDNSConnsPerIP  = 64
+	maxDNSConnections = 1024
+)
+
+// acceptQuery refuses what a resolver never sends in a query: records in the
+// answer and authority sections.
+func acceptQuery(h dns.Header) dns.MsgAcceptAction {
+	if h.Ancount > 0 || h.Nscount > 0 {
+		return dns.MsgReject
+	}
+	return dns.DefaultMsgAcceptFunc(h)
+}
+
+// smallReader closes TCP connections that send a query larger than maxDNSQuery.
+type smallReader struct{ dns.Reader }
+
+func (r smallReader) ReadTCP(conn net.Conn, timeout time.Duration) ([]byte, error) {
+	m, err := r.Reader.ReadTCP(conn, timeout)
+	if err == nil && len(m) > maxDNSQuery {
+		return nil, errors.New("query too large")
+	}
+	return m, err
+}
+
+// limitListener bounds the open connections, in total and of each address.
+type limitListener struct {
+	net.Listener
+	mu    sync.Mutex
+	total int
+	open  map[string]int
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		ip, _, _ := net.SplitHostPort(c.RemoteAddr().String())
+		l.mu.Lock()
+		full := l.total >= maxDNSConnections || l.open[ip] >= maxDNSConnsPerIP
+		if !full {
+			l.total++
+			l.open[ip]++
+		}
+		l.mu.Unlock()
+		if full {
+			_ = c.Close()
+			continue
+		}
+		return &limitConn{Conn: c, release: func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.total--
+			if l.open[ip]--; l.open[ip] == 0 {
+				delete(l.open, ip)
+			}
+		}}, nil
+	}
+}
+
+type limitConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitConn) Close() error {
+	c.once.Do(c.release)
+	return c.Conn.Close()
 }
 
 func (s *DNSServer) Shutdown() {
@@ -147,6 +268,12 @@ func (s *DNSServer) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 		_ = w.WriteMsg(m)
 		return
 	}
+	release, ok := s.forwardSlot(w.RemoteAddr())
+	if !ok {
+		dns.HandleFailed(w, req)
+		return
+	}
+	defer release()
 	netw := "udp"
 	if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
 		netw = "tcp"

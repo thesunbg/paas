@@ -69,7 +69,7 @@ func (s *Server) handleInstallTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := context.WithoutCancel(r.Context())
-	created, dbs, err := s.installTemplateWith(ctx, p, tpl, in.Name, in.Domain, in.Env, installOptions{Size: in.Size, QoS: in.QoS})
+	created, dbs, err := s.installTemplateWith(ctx, p, tpl, in.Name, in.Domain, in.Env, installOptions{Size: in.Size, QoS: in.QoS, DomainVerified: currentUser(r).IsAdmin})
 	if err != nil {
 		writeError(w, 400, err.Error())
 		return
@@ -93,6 +93,10 @@ type installOptions struct {
 	Size, QoS string
 	// Restricted adds each service's Restricted env (a class on one server).
 	Restricted bool
+	// Published serves SetupFirst services right away.
+	Published bool
+	// DomainVerified: the custom domain needs no proof (an administrator's request).
+	DomainVerified bool
 }
 
 // validInstallSize checks the size and QoS a caller asked for ("" keeps the template's).
@@ -150,7 +154,8 @@ func (s *Server) installTemplateWith(ctx context.Context, p *store.Project, tpl 
 		svcs[i] = ts
 	}
 	svcs = sizedServices(svcs, io.Size, io.QoS)
-	opts := templateOpts{Domain: domain, Rename: map[string]string{}, Sleep: io.Sleep, SleepExplicit: io.SleepExplicit}
+	opts := templateOpts{Domain: domain, Rename: map[string]string{}, Sleep: io.Sleep, SleepExplicit: io.SleepExplicit,
+		Published: io.Published, DomainVerified: io.DomainVerified}
 	if tpl.Repo != "" {
 		opts.Repo = &model.ServiceSource{Kind: "git", Repo: tpl.Repo, Branch: firstNonEmpty(tpl.Branch, "main")}
 	}
@@ -288,7 +293,7 @@ func (s *Server) handleImportRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	src := &model.ServiceSource{Kind: "git", Repo: in.Repo, Branch: in.Branch, AutoDeploy: true, InstallationID: in.InstallationID}
-	opts := templateOpts{Domain: in.Domain, Repo: src, Rename: in.Rename, Existing: in.Existing}
+	opts := templateOpts{Domain: in.Domain, Repo: src, Rename: in.Rename, Existing: in.Existing, DomainVerified: currentUser(r).IsAdmin}
 	if in.GitToken != "" {
 		enc, err := s.box.Encrypt(in.GitToken)
 		if err != nil {
@@ -321,6 +326,8 @@ type templateOpts struct {
 	Sleep       model.SleepPolicy // public web services get it (batches)
 	// SleepExplicit: Sleep also applies to KeepAwake services.
 	SleepExplicit bool
+	// Published and DomainVerified: see installOptions.
+	Published, DomainVerified bool
 }
 
 // freeNames renames the plan's services and databases whose name is already taken in the
@@ -393,6 +400,20 @@ func (s *Server) installPlan(ctx context.Context, p *store.Project, svcs []templ
 	existing, err := s.store.ServicesForProject(ctx, p.ID)
 	if err != nil {
 		return nil, nil, err
+	}
+	// Refuse what cannot work before anything is created.
+	for _, ts := range svcs {
+		if ts.Build != nil {
+			continue
+		}
+		if err := s.checkSourceImage(ts.Image); err != nil {
+			return nil, nil, fmt.Errorf("service %s: %w", ts.Name, err)
+		}
+	}
+	if opts.Domain = strings.ToLower(strings.TrimSpace(opts.Domain)); opts.Domain != "" {
+		if err := s.hostnameFree(ctx, opts.Domain); err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", opts.Domain, err)
+		}
 	}
 	taken := map[string]bool{}
 	for _, e := range existing {
@@ -476,26 +497,18 @@ func (s *Server) templateDBValues(p *store.Project, db *store.Database) template
 }
 
 func (s *Server) createTemplateServices(ctx context.Context, p *store.Project, list []templates.Service, dbs map[string]templates.DBValues, opts templateOpts, waitDBs ...string) ([]*store.Service, error) {
-	// Hosts first: services reference each other's public URLs (${svc.<name>.url}).
-	hosts := map[string]string{}
-	urls := map[string]string{}
-	first := true
-	for _, ts := range list {
-		if ts.Private || ts.Type == "worker" || ts.Port == 0 {
-			continue
-		}
-		host := s.generatedDomain(util.Slugify(opts.name(ts.Name)), p.Slug)
-		if first && opts.Domain != "" {
-			host = opts.Domain
-		}
-		first = false
-		hosts[ts.Name], urls[ts.Name] = host, s.urlFor(host)
-	}
+	// Rows first, then their hostnames, then the variables: services reference each other's
+	// public URLs (${svc.<name>.url}), which must be the hostnames they really hold.
 	var out []*store.Service
+	fail := func(err error) ([]*store.Service, error) {
+		for _, svc := range out { // nothing was deployed yet
+			_ = s.store.DeleteService(ctx, svc.ID)
+		}
+		return nil, err
+	}
 	for _, ts := range list {
 		name := opts.name(ts.Name)
 		slug := util.Slugify(name)
-		host := hosts[ts.Name]
 		typ := model.TypeWeb
 		if ts.Type == "worker" || ts.Port == 0 {
 			typ = model.TypeWorker
@@ -519,11 +532,11 @@ func (s *Server) createTemplateServices(ctx context.Context, p *store.Project, l
 		}
 		resources.Apply(&spec, size, firstNonEmpty(ts.QoS, model.QoSBurstable))
 		spec.VolumeBackupHours = ts.VolumeBackupHours
-		if opts.Sleep.Enabled && typ == model.TypeWeb && host != "" && (!ts.KeepAwake || opts.SleepExplicit) {
+		if opts.Sleep.Enabled && typ == model.TypeWeb && !ts.Private && (!ts.KeepAwake || opts.SleepExplicit) {
 			spec.Sleep = opts.Sleep
 		}
 		if err := resources.Normalize(typ, &spec); err != nil {
-			return out, fmt.Errorf("%s: %w", ts.Name, err)
+			return fail(fmt.Errorf("%s: %w", ts.Name, err))
 		}
 		svc := &store.Service{
 			ProjectID: p.ID, Name: name, Slug: slug, Type: typ,
@@ -531,7 +544,7 @@ func (s *Server) createTemplateServices(ctx context.Context, p *store.Project, l
 		}
 		if ts.Build != nil {
 			if opts.Repo == nil {
-				return out, fmt.Errorf("%s is built from source and needs a repository", ts.Name)
+				return fail(fmt.Errorf("%s is built from source and needs a repository", ts.Name))
 			}
 			svc.Source = *opts.Repo
 			svc.Source.RootDir, svc.Source.Dockerfile = ts.Build.RootDir, ts.Build.Dockerfile
@@ -542,24 +555,40 @@ func (s *Server) createTemplateServices(ctx context.Context, p *store.Project, l
 		svc, err := s.store.CreateService(ctx, svc)
 		if err != nil {
 			if store.IsUniqueViolation(err) {
-				return out, fmt.Errorf("a service named %q already exists in this project", slug)
+				return fail(fmt.Errorf("a service named %q already exists in this project", slug))
 			}
-			return out, err
+			return fail(err)
 		}
+		out = append(out, svc)
+	}
+	hosts := map[string]string{}
+	urls := map[string]string{}
+	first := true
+	for i, ts := range list {
+		if ts.Private || out[i].Type != model.TypeWeb {
+			continue
+		}
+		custom := ""
+		if first {
+			custom = opts.Domain
+		}
+		first = false
+		host, err := s.reserveHost(ctx, p, out[i], custom, opts.DomainVerified, opts.Published || !ts.SetupFirst)
+		if err != nil {
+			return fail(fmt.Errorf("%s: %w", ts.Name, err))
+		}
+		hosts[ts.Name], urls[ts.Name] = host, s.urlFor(host)
+	}
+	for i, ts := range list {
+		svc := out[i]
 		for k, v := range ts.Env {
-			_ = s.store.SetEnvVar(ctx, svc.ID, k, s.box.MustEncrypt(templates.ExpandWith(v, dbs, urls, urls[ts.Name], host)))
+			_ = s.store.SetEnvVar(ctx, svc.ID, k, s.box.MustEncrypt(templates.ExpandWith(v, dbs, urls, urls[ts.Name], hosts[ts.Name])))
 		}
 		for env, name := range ts.Links {
 			if d, ok := dbs[name]; ok {
 				_ = s.store.LinkDatabase(ctx, svc.ID, d.ID, env)
 			}
 		}
-		if host != "" {
-			if _, err := s.store.AddDomain(ctx, svc.ID, host, opts.Domain == "" || host != opts.Domain); err != nil {
-				_, _ = s.store.AddDomain(ctx, svc.ID, s.generatedDomain(slug+"-"+util.RandomToken(2), p.Slug), true)
-			}
-		}
-		out = append(out, svc)
 		svcCopy := svc
 		go func() {
 			// Deploy once the databases accept connections and the services it
@@ -576,6 +605,25 @@ func (s *Server) createTemplateServices(ctx context.Context, p *store.Project, l
 		}()
 	}
 	return out, nil
+}
+
+// reserveHost gives a new service its hostname and returns the one its URLs use: the custom
+// domain, else the generated one (with a suffix when another service has it). A custom
+// domain that still needs its DNS proof comes with the generated one, to be reachable meanwhile.
+func (s *Server) reserveHost(ctx context.Context, p *store.Project, svc *store.Service, custom string, verified, published bool) (string, error) {
+	if custom != "" {
+		d, err := s.addCustomDomain(ctx, svc.ID, custom, verified, published)
+		if err != nil || d.Verified {
+			return custom, err
+		}
+	}
+	gen := store.Domain{ServiceID: svc.ID, Hostname: s.generatedDomain(svc.Slug, p.Slug), IsGenerated: true, Verified: true, Published: published}
+	_, err := s.store.CreateDomain(ctx, gen)
+	if errors.Is(err, store.ErrHostnameTaken) {
+		gen.Hostname = s.generatedDomain(svc.Slug+"-"+util.RandomToken(2), p.Slug)
+		_, err = s.store.CreateDomain(ctx, gen)
+	}
+	return firstNonEmpty(custom, gen.Hostname), err
 }
 
 // waitDatabasesReady waits for the databases to be provisioned. It reports one
@@ -616,7 +664,7 @@ func (s *Server) inspectRepo(ctx context.Context, p *store.Project, req proto.De
 		if err := s.checkInstallation(ctx, p.TeamID, installationID); err != nil {
 			return nil, 400, err
 		}
-		auth, err := s.gitToken(ctx, &store.Service{Source: model.ServiceSource{InstallationID: installationID, Repo: req.Repo}})
+		auth, err := s.gitToken(ctx, &store.Service{ProjectID: p.ID, Source: model.ServiceSource{InstallationID: installationID, Repo: req.Repo}})
 		if err != nil {
 			return nil, 502, err
 		}

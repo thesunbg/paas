@@ -29,9 +29,59 @@ func (s *Server) onHeartbeat(m *nats.Msg) {
 
 // onNodeHeartbeat serves paas.node.<id>.heartbeat: the id comes from the subject, never the payload.
 func (s *Server) onNodeHeartbeat(m *nats.Msg) {
-	var hb proto.Heartbeat
 	id := proto.NodeIDFromSubject(m.Subject)
-	if id == "" || json.Unmarshal(m.Data, &hb) != nil {
+	if id == "" {
+		return
+	}
+	s.beats.push(id, m, s.nodeHeartbeat)
+}
+
+// beatInterval is the least time between two heartbeats of one node (they send one every few seconds).
+const beatInterval = time.Second
+
+// beatQueue handles the heartbeats of each node apart from those of the others, so a
+// slow or noisy node delays only itself. Of the waiting ones only the latest is kept.
+type beatQueue struct {
+	mu    sync.Mutex
+	nodes map[string]*nats.Msg // node -> waiting heartbeat; present while a worker runs
+}
+
+func (q *beatQueue) push(id string, m *nats.Msg, handle func(string, *nats.Msg)) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.nodes == nil {
+		q.nodes = map[string]*nats.Msg{}
+	}
+	if _, busy := q.nodes[id]; busy {
+		q.nodes[id] = m
+		return
+	}
+	q.nodes[id] = nil
+	go func() {
+		for {
+			start := time.Now()
+			handle(id, m)
+			time.Sleep(beatInterval - time.Since(start))
+			q.mu.Lock()
+			if m = q.nodes[id]; m == nil {
+				delete(q.nodes, id)
+				q.mu.Unlock()
+				return
+			}
+			q.nodes[id] = nil
+			q.mu.Unlock()
+		}
+	}()
+}
+
+func (s *Server) nodeHeartbeat(id string, m *nats.Msg) {
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("panic in a heartbeat", "node", id, "panic", p)
+		}
+	}()
+	var hb proto.Heartbeat
+	if json.Unmarshal(m.Data, &hb) != nil {
 		return
 	}
 	hb.NodeID = id
@@ -76,6 +126,7 @@ func (s *Server) handleHeartbeat(m *nats.Msg, hb *proto.Heartbeat) {
 		if _, err := s.store.FailLostJobs(ctx, hb.NodeID, hb.Jobs); err != nil {
 			slog.Warn("fail lost jobs", "node", hb.NodeID, "err", err)
 		}
+		s.stopUnknownJobs(ctx, hb.NodeID, hb.JobContainers)
 	}
 	reported := map[string]bool{}
 	changed := false
@@ -321,7 +372,21 @@ func (s *Server) onProxyStats(m *nats.Msg) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	ids := make([]string, 0, len(st.Hits))
+	for id := range st.Hits {
+		ids = append(ids, id)
+	}
+	known, err := s.store.KnownServices(ctx, ids)
+	if err != nil {
+		slog.Warn("proxy stats", "err", err)
+		return
+	}
+	now := time.Now().Unix()
 	for id, h := range st.Hits {
+		if !known[id] {
+			continue
+		}
+		h.LastRequest = min(h.LastRequest, now)
 		s.traffic.add(id, h.Requests, h.Errors5xx)
 		if h.LastRequest > 0 {
 			_ = s.store.TouchServiceRequest(ctx, id, time.Unix(h.LastRequest, 0))
@@ -445,6 +510,9 @@ func (s *Server) maintenanceLoop(ctx context.Context) {
 		if tick%10 == 2 {
 			s.backupWatchTick(ctx)
 		}
+		if tick%5 == 0 {
+			go s.domainTick(ctx)
+		}
 		s.volumeBackupTick(ctx)
 		if tick%3 == 0 {
 			s.staticFailoverTick(ctx)
@@ -473,7 +541,7 @@ func (s *Server) imageGC(ctx context.Context) {
 			continue
 		}
 		var rep proto.GenericReply
-		if err := s.requestAgent(ctx, n.ID, proto.CmdImageGC, proto.ImageGCRequest{Prefix: "paas.local/", Keep: keep}, &rep, 2*time.Minute); err != nil {
+		if err := s.requestAgent(ctx, n.ID, proto.CmdImageGC, proto.ImageGCRequest{Prefix: localRegistry + "/", Keep: keep, Pinned: true}, &rep, 2*time.Minute); err != nil {
 			slog.Warn("image gc", "node", n.Name, "err", err)
 		}
 	}

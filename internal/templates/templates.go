@@ -30,6 +30,10 @@ type Service struct {
 	Build *Build `json:"build,omitempty"`
 	// Private services get no public domain; other services reach them by name.
 	Private bool `json:"private,omitempty"`
+	// SetupFirst: whoever opens the app first becomes its administrator (or it starts with
+	// well-known credentials). Its domain is reserved but only served once the owner
+	// publishes the service, ready to set it up.
+	SetupFirst bool `json:"setup_first,omitempty"`
 	// Links are environment variables that receive a database's URL (env -> database name).
 	Links map[string]string `json:"links,omitempty"`
 	// Inputs are variables the user fills in before the services are created.
@@ -96,7 +100,7 @@ var All = []Template{
 		Description: "The world's most popular CMS, with a MariaDB database on the shared server.",
 		Databases:   []Database{{Name: "wordpress", Engine: "mariadb"}},
 		Services: []Service{{
-			Name: "wordpress", Image: "docker.io/library/wordpress:6-apache", Type: "web", Port: 80, Size: "small",
+			Name: "wordpress", Image: "docker.io/library/wordpress:6-apache", Type: "web", Port: 80, Size: "small", SetupFirst: true,
 			Env: map[string]string{
 				"WORDPRESS_DB_HOST": "${db.wordpress.host}:${db.wordpress.port}", "WORDPRESS_DB_USER": "${db.wordpress.user}",
 				"WORDPRESS_DB_PASSWORD": "${db.wordpress.password}", "WORDPRESS_DB_NAME": "${db.wordpress.name}",
@@ -113,7 +117,7 @@ var All = []Template{
 			// Pinned: :latest would jump major versions (breaking changes) on a redeploy.
 			// medium: n8n 2.x peaks at ~460 MB just starting (main process + its task runner),
 			// so the 512 MB of small gets it OOM-killed on a first boot.
-			Name: "n8n", Image: "docker.io/n8nio/n8n:2.47.3", Type: "web", Port: 5678, Size: "medium",
+			Name: "n8n", Image: "docker.io/n8nio/n8n:2.47.3", Type: "web", Port: 5678, Size: "medium", SetupFirst: true,
 			Env: map[string]string{
 				"DB_TYPE": "postgresdb", "DB_POSTGRESDB_HOST": "${db.n8n.host}", "DB_POSTGRESDB_PORT": "${db.n8n.port}",
 				"DB_POSTGRESDB_DATABASE": "${db.n8n.name}", "DB_POSTGRESDB_USER": "${db.n8n.user}", "DB_POSTGRESDB_PASSWORD": "${db.n8n.password}",
@@ -140,16 +144,16 @@ var All = []Template{
 		ID: "uptime-kuma", Title: "Uptime Kuma", Category: "Monitoring",
 		Description: "Self-hosted uptime monitoring with status pages.",
 		Services: []Service{{
-			Name: "uptime", Image: "docker.io/louislam/uptime-kuma:1", Type: "web", Port: 3001, Size: "micro",
+			Name: "uptime", Image: "docker.io/louislam/uptime-kuma:1", Type: "web", Port: 3001, Size: "micro", SetupFirst: true,
 			Volumes: []model.Volume{{Name: "data", Path: "/app/data"}},
 		}},
 	},
 	{
 		ID: "umami", Title: "Umami", Category: "Analytics",
-		Description: "Privacy-friendly web analytics (Google Analytics alternative).",
+		Description: "Privacy-friendly web analytics (Google Analytics alternative). Sign in with admin / umami and change the password as soon as it is published.",
 		Databases:   []Database{{Name: "umami", Engine: "postgres"}},
 		Services: []Service{{
-			Name: "umami", Image: "ghcr.io/umami-software/umami:postgresql-latest", Type: "web", Port: 3000, Size: "small",
+			Name: "umami", Image: "ghcr.io/umami-software/umami:postgresql-latest", Type: "web", Port: 3000, Size: "small", SetupFirst: true,
 			Env:    map[string]string{"DATABASE_URL": "${db.umami.url}", "APP_SECRET": "${random}"},
 			Health: "/api/heartbeat",
 		}},
@@ -159,7 +163,7 @@ var All = []Template{
 		Description: "Lightweight self-hosted Git service.",
 		Databases:   []Database{{Name: "gitea", Engine: "postgres"}},
 		Services: []Service{{
-			Name: "gitea", Image: "docker.io/gitea/gitea:1.22", Type: "web", Port: 3000, Size: "small",
+			Name: "gitea", Image: "docker.io/gitea/gitea:1.22", Type: "web", Port: 3000, Size: "small", SetupFirst: true,
 			Env: map[string]string{
 				"GITEA__database__DB_TYPE": "postgres", "GITEA__database__HOST": "${db.gitea.host}:${db.gitea.port}",
 				"GITEA__database__NAME": "${db.gitea.name}", "GITEA__database__USER": "${db.gitea.user}", "GITEA__database__PASSWD": "${db.gitea.password}",
@@ -173,7 +177,7 @@ var All = []Template{
 		Description: "Business intelligence dashboards on top of your databases.",
 		Databases:   []Database{{Name: "metabase", Engine: "postgres"}},
 		Services: []Service{{
-			Name: "metabase", Image: "docker.io/metabase/metabase:latest", Type: "web", Port: 3000, Size: "medium",
+			Name: "metabase", Image: "docker.io/metabase/metabase:latest", Type: "web", Port: 3000, Size: "medium", SetupFirst: true,
 			Env: map[string]string{
 				"MB_DB_TYPE": "postgres", "MB_DB_HOST": "${db.metabase.host}", "MB_DB_PORT": "${db.metabase.port}",
 				"MB_DB_DBNAME": "${db.metabase.name}", "MB_DB_USER": "${db.metabase.user}", "MB_DB_PASS": "${db.metabase.password}",
@@ -186,7 +190,7 @@ var All = []Template{
 		Description: "A dedicated Redis with the Redis Insight web UI.",
 		Databases:   []Database{{Name: "cache", Engine: "redis", Mode: "dedicated"}},
 		Services: []Service{{
-			Name: "redis-insight", Image: "docker.io/redis/redisinsight:latest", Type: "web", Port: 5540, Size: "small",
+			Name: "redis-insight", Image: "docker.io/redis/redisinsight:latest", Type: "web", Port: 5540, Size: "small", Private: true,
 			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
 		}},
 	},

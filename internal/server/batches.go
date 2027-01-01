@@ -103,7 +103,8 @@ func (in *batchInput) applyDefaults(tpl *templates.Template) {
 // installOptions is what each copy is installed with.
 func (in *batchInput) installOptions() installOptions {
 	_, sl := in.pacing()
-	return installOptions{Sleep: sl, SleepExplicit: in.Sleep != nil && *in.Sleep, Size: in.Size, QoS: in.QoS,
+	// Copies are handed out as links: they are public from the start.
+	return installOptions{Published: true, Sleep: sl, SleepExplicit: in.Sleep != nil && *in.Sleep, Size: in.Size, QoS: in.QoS,
 		Restricted: in.Restricted != nil && *in.Restricted}
 }
 
@@ -704,6 +705,9 @@ func (s *Server) createLearner(ctx context.Context, name, email, project string)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("account %s: %w", email, err)
 	}
+	if err := s.store.VerifyEmail(ctx, u.ID); err != nil { // created by an administrator
+		return u.ID, "", nil, err
+	}
 	team, err := s.store.CreateTeam(ctx, name+"'s team", util.Slugify(name)+"-"+util.RandomToken(2), u.ID, false)
 	if err != nil {
 		return u.ID, "", nil, err
@@ -747,7 +751,7 @@ func (s *Server) loadBatch(ctx context.Context, id string, withItems bool) (*bat
 		return nil, err
 	}
 	rows, err := s.store.Q(ctx).Query(ctx, `SELECT i.idx, i.label, i.email, i.password_enc, i.project_id, i.service_id, i.error, COALESCE(sv.status,''),
-			COALESCE((SELECT d.hostname FROM domains d WHERE d.service_id=i.service_id ORDER BY d.is_generated, d.created_at LIMIT 1), '')
+			COALESCE((SELECT d.hostname FROM domains d WHERE d.service_id=i.service_id AND d.verified_at IS NOT NULL AND d.published ORDER BY d.is_generated, d.created_at LIMIT 1), '')
 		FROM batch_items i LEFT JOIN services sv ON sv.id=i.service_id WHERE i.batch_id=$1 ORDER BY i.idx`, id)
 	if err != nil {
 		return nil, err
@@ -904,9 +908,12 @@ func (s *Server) deleteBatch(ctx context.Context, id string) {
 				_ = s.store.DeleteProject(ctx, p.ID)
 				_, _ = s.store.Q(ctx).Exec(ctx, `DELETE FROM teams t WHERE t.id=$1 AND NOT t.is_system AND NOT EXISTS (SELECT 1 FROM projects WHERE team_id=t.id)`, p.TeamID)
 			}
-			if it.user != nil {
-				_, _ = s.store.Q(ctx).Exec(ctx, `DELETE FROM users WHERE id=$1 AND NOT is_admin`, *it.user)
-			}
+		}
+		if mode == "accounts" && it.user != nil {
+			// Also when the learner deleted the project or made others of their own.
+			s.deleteBatchAccount(ctx, *it.user)
+		}
+		if it.project != nil && (mode == "accounts" || shared == nil) {
 			continue
 		}
 		if it.service != nil {
@@ -932,6 +939,29 @@ func (s *Server) deleteBatch(ctx context.Context, id string) {
 	}
 	_, _ = s.store.Q(ctx).Exec(ctx, `DELETE FROM batches WHERE id=$1`, id)
 	slog.Info("batch deleted", "batch", id, "items", len(items))
+}
+
+// deleteBatchAccount removes an account a batch created, with the teams only it belongs to.
+func (s *Server) deleteBatchAccount(ctx context.Context, userID string) {
+	u, err := s.store.UserByID(ctx, userID)
+	if err != nil || u.IsAdmin {
+		return
+	}
+	teams, err := s.store.OrphanedTeams(ctx, userID)
+	if err != nil {
+		slog.Warn("batch account", "user", userID, "err", err)
+		return
+	}
+	for _, t := range teams {
+		projects, _ := s.store.ProjectsForTeam(ctx, t.ID)
+		for _, p := range projects {
+			s.deleteProjectContents(ctx, p.ID)
+			_ = s.store.DeleteProject(ctx, p.ID)
+		}
+	}
+	_, _ = s.store.Q(ctx).Exec(ctx, `DELETE FROM teams t USING memberships m WHERE m.team_id=t.id AND m.user_id=$1 AND NOT t.is_system
+		AND NOT EXISTS (SELECT 1 FROM memberships o WHERE o.team_id=t.id AND o.user_id<>$1) AND NOT EXISTS (SELECT 1 FROM projects WHERE team_id=t.id)`, userID)
+	_, _ = s.store.Q(ctx).Exec(ctx, `DELETE FROM users WHERE id=$1 AND NOT is_admin`, userID)
 }
 
 // deleteProjectContents removes a project's databases and services (as deleting the project does).

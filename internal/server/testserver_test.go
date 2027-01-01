@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -68,6 +69,10 @@ func newTestServer(t *testing.T) (*Server, http.Handler) {
 		t.Fatal(err)
 	}
 	s := &Server{cfg: config.Server{BaseDomain: "apps.test"}, store: st, box: box}
+	// No test depends on the network's DNS: records do not exist unless a test says so.
+	s.lookupTXT = func(_ context.Context, name string) ([]string, error) {
+		return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+	}
 	// loginGuard and signupGuard are package-level: start every test clean.
 	loginGuard.mu.Lock()
 	loginGuard.failures = map[string][]time.Time{}

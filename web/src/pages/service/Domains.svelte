@@ -6,6 +6,7 @@
   import { t } from '../../lib/i18n.svelte';
   import ErrorMsg from '../../components/ErrorMsg.svelte';
   import Icon from '../../components/Icon.svelte';
+  import PublishNotice from '../../components/PublishNotice.svelte';
   import CopyButton from '../../components/CopyButton.svelte';
 
   let { detail, reload, canEdit }: { detail: ServiceDetail; reload: () => Promise<void>; canEdit: boolean } = $props();
@@ -14,6 +15,7 @@
   let busy = $state(false);
   let error = $state('');
   let lastAdded = $state('');
+  let verifying = $state('');
 
   async function add(e: SubmitEvent) {
     e.preventDefault();
@@ -23,7 +25,8 @@
     error = '';
     try {
       const d = await api.addDomain(detail.service.id, h);
-      toast.success(t('Added {host}', { host: d.hostname }));
+      if (d.verified) toast.success(t('Added {host}', { host: d.hostname }));
+      else toast.success(t('Added {host}. Prove that it is yours with the DNS record shown below.', { host: d.hostname }));
       lastAdded = d.hostname;
       hostname = '';
       await reload();
@@ -31,6 +34,19 @@
       error = errorMessage(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function verify(id: string) {
+    verifying = id;
+    try {
+      const d = await api.verifyDomain(detail.service.id, id);
+      toast.success(t('{host} is verified', { host: d.hostname }));
+      await reload();
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      verifying = '';
     }
   }
 
@@ -50,6 +66,7 @@
 </script>
 
 <div class="stack-lg">
+  <PublishNotice {detail} {reload} {canEdit} />
   <div class="card table-wrap">
     <table>
       <thead><tr><th>{t('Hostname')}</th><th>{t('Type')}</th><th class="hide-sm">{t('Added')}</th><th class="right"></th></tr></thead>
@@ -57,11 +74,25 @@
         {#each detail.domains as d (d.id)}
           <tr>
             <td>
-              <a href="{scheme}://{d.hostname}" target="_blank" rel="noreferrer" class="row nowrap" style="gap:4px;display:inline-flex">{d.hostname}<Icon name="external" size={12} /></a>
+              {#if d.verified && d.published}
+                <a href="{scheme}://{d.hostname}" target="_blank" rel="noreferrer" class="row nowrap" style="gap:4px;display:inline-flex">{d.hostname}<Icon name="external" size={12} /></a>
+              {:else}
+                {d.hostname}
+              {/if}
+              {#if !d.verified}
+                <div class="small muted" style="margin-top:4px">
+                  {t('Not served yet: add this TXT record to the DNS of the domain, then verify.')}
+                  <div class="row nowrap"><code class="break">{d.txt_name}</code><CopyButton text={d.txt_name ?? ''} /></div>
+                  <div class="row nowrap"><code class="break">{d.txt_value}</code><CopyButton text={d.txt_value ?? ''} /></div>
+                </div>
+              {/if}
             </td>
-            <td><span class="badge {d.is_generated ? '' : 'blue'}">{d.is_generated ? t('generated') : t('custom')}</span></td>
+            <td><span class="badge {d.is_generated ? '' : 'blue'}">{d.is_generated ? t('generated') : t('custom')}</span>{#if !d.verified} <span class="badge">{t('unverified')}</span>{/if}</td>
             <td class="hide-sm faint small">{relTime(d.created_at)}</td>
-            <td class="right">
+            <td class="right nowrap">
+              {#if canEdit && !d.verified}
+                <button class="sm" onclick={() => verify(d.id)} disabled={!!verifying}>{#if verifying === d.id}<span class="spinner"></span>{/if}{t('Verify')}</button>
+              {/if}
               {#if canEdit && !d.is_generated}
                 <button class="sm danger" onclick={() => remove(d.id, d.hostname)} aria-label={t('Remove {host}', { host: d.hostname })}><Icon name="trash" size={12} /></button>
               {/if}

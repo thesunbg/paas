@@ -1,7 +1,10 @@
 // Package model holds the types shared between the control plane, agents and proxies.
 package model
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Service types.
 const (
@@ -97,6 +100,13 @@ type Volume struct {
 	Path string `json:"path"`
 }
 
+// ValidName reports whether the name can be a directory below the service's
+// volume directory. "." would be that directory itself: a container that mounts
+// it can replace its other volumes with links into the node.
+func (v Volume) ValidName() bool {
+	return v.Name != "" && v.Name != "." && !strings.Contains(v.Name, "..") && !strings.ContainsAny(v.Name, "/\\\x00")
+}
+
 type SleepPolicy struct {
 	Enabled     bool `json:"enabled"`
 	IdleMinutes int  `json:"idle_minutes,omitempty"`
@@ -169,6 +179,7 @@ type RouteGate struct {
 
 type RouteTable struct {
 	Version   int64     `json:"version"`
+	Epoch     string    `json:"epoch,omitempty"` // of the process that counts Version
 	Routes    []Route   `json:"routes"`
 	Generated time.Time `json:"generated"`
 	// TCP exposes managed databases on DBHost:<port> through every edge proxy.

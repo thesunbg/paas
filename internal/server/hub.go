@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"github.com/thesunbg/paas/internal/bus"
 	"log/slog"
 	"strings"
 	"sync"
@@ -99,6 +100,9 @@ func (h *LogHub) Subscribe(id string) (chan []string, func()) {
 }
 
 func respondJSON(m *nats.Msg, v any) error {
+	if !bus.ReplyOK(m) {
+		return nil
+	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err

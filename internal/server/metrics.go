@@ -27,6 +27,16 @@ func (t *traffic) add(serviceID string, requests, errors int64) {
 	defer t.mu.Unlock()
 	b := t.buckets[serviceID]
 	if b == nil {
+		// A new service is rare enough to drop those without traffic for an hour here.
+		for id, old := range t.buckets {
+			idle := true
+			for at := range old {
+				idle = idle && at < time.Now().Unix()/10-360
+			}
+			if idle {
+				delete(t.buckets, id)
+			}
+		}
 		b = map[int64][2]int64{}
 		t.buckets[serviceID] = b
 	}

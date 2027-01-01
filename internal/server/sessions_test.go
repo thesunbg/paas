@@ -115,7 +115,11 @@ func TestDisable2FARevokes(t *testing.T) {
 func mustSession(t *testing.T, s *Server, userID string) string {
 	t.Helper()
 	tok := "sess-" + userID
-	if err := s.store.CreateSession(context.Background(), util.HashToken(tok), userID, time.Now().Add(time.Hour)); err != nil {
+	u, err := s.store.UserByID(context.Background(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.CreateSession(context.Background(), util.HashToken(tok), u, store.SignIn{}, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	return tok

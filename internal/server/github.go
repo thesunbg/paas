@@ -177,6 +177,10 @@ func (s *Server) reportCommitStatus(ctx context.Context, svc *store.Service, d *
 // githubPost calls the GitHub API for a service with its app installation or personal token.
 func (s *Server) githubPost(ctx context.Context, svc *store.Service, path string, body any) error {
 	if svc.Source.InstallationID != 0 {
+		// It may have been linked to another team since the service was set up.
+		if err := s.checkInstallation(ctx, s.teamOfService(ctx, svc), svc.Source.InstallationID); err != nil {
+			return err
+		}
 		c, err := s.githubApp(ctx)
 		if err != nil {
 			return err
@@ -207,6 +211,9 @@ func (s *Server) githubPost(ctx context.Context, svc *store.Service, path string
 // for the repository's host (never a credential of another host).
 func (s *Server) gitToken(ctx context.Context, svc *store.Service) (gitAuth, error) {
 	if svc.Source.InstallationID != 0 {
+		if err := s.checkInstallation(ctx, s.teamOfService(ctx, svc), svc.Source.InstallationID); err != nil {
+			return gitAuth{}, err
+		}
 		c, err := s.githubApp(ctx)
 		if err != nil {
 			return gitAuth{}, err

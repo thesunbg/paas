@@ -37,7 +37,7 @@
   };
   const blank = (): Form => ({
     name: '', slug: '', issuer: '', client_id: '', client_secret: '', scopes: 'openid email profile', enabled: true, trusted: '', allowed: '',
-    enforce: '', auto_provision: false, default_team_id: '', default_role: 'developer', groups_claim: 'groups', group_roles: [], skip_totp: true,
+    enforce: '', auto_provision: false, default_team_id: '', default_role: 'developer', groups_claim: 'groups', group_roles: [], skip_totp: false,
   });
   let form = $state<Form>(blank());
   const teams = $derived(session.me?.teams ?? []);

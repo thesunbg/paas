@@ -242,7 +242,7 @@ func (s *Server) freezeWrites(ctx context.Context, db *store.Database, st *store
 		s.stopService(ctx, svc)
 	}
 	if cmd, err := databases.SetReadOnly(db.Engine, st.OldShared, oc, true); err == nil {
-		if _, err := s.execOutput(ctx, serverID, cmd, time.Minute); err != nil {
+		if _, err := s.execOutput(ctx, serverID, cmd, readOnlyTimeout); err != nil {
 			return fmt.Errorf("freeze writes: %w", err)
 		}
 	}
@@ -340,7 +340,7 @@ func (s *Server) abortMove(ctx context.Context, db *store.Database, st *store.Mo
 	if !db.Options.ReadOnly { // a quota freeze that was on before the move stays on
 		if oc, _, err := s.dbCreds(ctx, db); err == nil {
 			if cmd, err := databases.SetReadOnly(db.Engine, st.OldShared, oc, false); err == nil {
-				if _, err := s.execOutput(ctx, st.OldService, cmd, time.Minute); err != nil {
+				if _, err := s.execOutput(ctx, st.OldService, cmd, readOnlyTimeout); err != nil {
 					slog.Warn("allow writes again", "db", db.Name, "err", err)
 					msg += " (writes could not be re-enabled: " + err.Error() + ")"
 				}
@@ -359,7 +359,7 @@ func (s *Server) finishMove(ctx context.Context, db *store.Database, st *store.M
 	if db.Options.ReadOnly { // over quota before the move: the new database is not frozen yet
 		if oc, _, err := s.dbCreds(ctx, db); err == nil {
 			if cmd, err := databases.SetReadOnly(db.Engine, db.Mode == "shared", oc, true); err == nil {
-				_, _ = s.execOutput(ctx, st.NewService, cmd, time.Minute)
+				_, _ = s.execOutput(ctx, st.NewService, cmd, readOnlyTimeout)
 			}
 		}
 	}

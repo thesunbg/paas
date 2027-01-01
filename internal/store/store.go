@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -33,6 +34,12 @@ const casAttempts = 5
 
 type Store struct {
 	DB *pgxpool.Pool
+
+	// Every advisory lock of this process is held by one connection of its own, so
+	// that waiting for locks never uses up the pool that the lock holders need.
+	lockMu   sync.Mutex
+	lockConn *pgx.Conn
+	held     map[string]bool
 }
 
 func Open(ctx context.Context, url string) (*Store, error) {
@@ -52,7 +59,15 @@ func Open(ctx context.Context, url string) (*Store, error) {
 	return &Store{DB: pool}, nil
 }
 
-func (s *Store) Close() { s.DB.Close() }
+func (s *Store) Close() {
+	s.lockMu.Lock()
+	if s.lockConn != nil {
+		_ = s.lockConn.Close(context.Background())
+		s.lockConn = nil
+	}
+	s.lockMu.Unlock()
+	s.DB.Close()
+}
 
 // Migrate applies embedded migrations in lexical order, once each.
 func (s *Store) Migrate(ctx context.Context) error {
@@ -142,41 +157,58 @@ func (s *Store) Audit(ctx context.Context, userID, teamID *string, action, targe
 	_, _ = s.q(ctx).Exec(ctx, `INSERT INTO audit_logs (user_id, team_id, action, target) VALUES ($1,$2,$3,$4)`, userID, teamID, action, target)
 }
 
-// AdvisoryLock takes a session advisory lock for key, polling so that waiters do not
-// hold pool connections. The returned function releases it.
+// AdvisoryLock takes a cluster-wide lock for key, polling until it is free. The
+// returned function releases it. When ctx ends first the lock is not held: the
+// caller's next query fails with the same ctx.
 func (s *Store) AdvisoryLock(ctx context.Context, key string) func() {
 	for {
-		conn, err := s.DB.Acquire(ctx)
-		if err != nil {
-			time.Sleep(200 * time.Millisecond)
-			continue
+		if release, ok := s.TryAdvisoryLock(ctx, key); ok {
+			return release
 		}
-		var ok bool
-		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext($1))`, key).Scan(&ok); err == nil && ok {
-			return func() {
-				_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtext($1))`, key)
-				conn.Release()
-			}
+		select {
+		case <-ctx.Done():
+			return func() {}
+		case <-time.After(100 * time.Millisecond):
 		}
-		conn.Release()
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 
 // TryAdvisoryLock makes a single attempt at the lock. For background loops, which
 // must skip a busy key instead of queueing behind it.
 func (s *Store) TryAdvisoryLock(ctx context.Context, key string) (func(), bool) {
-	conn, err := s.DB.Acquire(ctx)
-	if err != nil {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if ctx.Err() != nil || s.held[key] {
 		return nil, false
 	}
+	// Not ctx: cancelling a query closes the connection, and with it every lock.
+	qctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if s.lockConn == nil || s.lockConn.IsClosed() {
+		conn, err := pgx.ConnectConfig(qctx, s.DB.Config().ConnConfig.Copy())
+		if err != nil {
+			return nil, false
+		}
+		s.lockConn = conn
+	}
+	conn := s.lockConn
 	var ok bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext($1))`, key).Scan(&ok); err != nil || !ok {
-		conn.Release()
+	if err := conn.QueryRow(qctx, `SELECT pg_try_advisory_lock(hashtext($1))`, key).Scan(&ok); err != nil || !ok {
 		return nil, false
 	}
+	if s.held == nil {
+		s.held = map[string]bool{}
+	}
+	s.held[key] = true
 	return func() {
-		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtext($1))`, key)
-		conn.Release()
+		s.lockMu.Lock()
+		defer s.lockMu.Unlock()
+		delete(s.held, key)
+		if s.lockConn != conn || conn.IsClosed() {
+			return // the lock went with its connection
+		}
+		qctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(qctx, `SELECT pg_advisory_unlock(hashtext($1))`, key)
 	}, true
 }

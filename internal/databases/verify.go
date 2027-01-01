@@ -19,26 +19,27 @@ const InventoryMax = 200
 func Inventory(engine string, shared bool, c Credentials) (Command, error) {
 	switch engine {
 	case Postgres:
-		user := c.Username
-		if shared {
-			user = "postgres"
-		}
+		// As the database's own user, never the superuser: planning a query on a
+		// tenant's table can already run the tenant's functions (index expressions).
 		sql := fmt.Sprintf(`SELECT 'T|' || schemaname || '.' || relname FROM pg_stat_user_tables ORDER BY 1;
 SELECT format('SELECT %%L, count(*) FROM %%I.%%I', 'C|' || s || '.' || t, s, t)
-  FROM (SELECT schemaname s, relname t FROM pg_stat_user_tables ORDER BY pg_total_relation_size(relid) DESC, 1, 2 LIMIT %d) x \gexec
+  FROM (SELECT schemaname s, relname t FROM pg_stat_user_tables WHERE has_table_privilege(relid, 'SELECT') ORDER BY pg_total_relation_size(relid) DESC, 1, 2 LIMIT %d) x \gexec
 `, InventoryMax)
-		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-At", "-F", "|", "-U", user, "-d", c.DBName}, Stdin: sql}, nil
+		return Command{Cmd: []string{"psql", "-v", "ON_ERROR_STOP=1", "-At", "-F", "|", "-U", c.Username, "-d", c.DBName},
+			Env: []string{pgAdminEnv, "PGPASSWORD=" + c.Password}, Stdin: sql}, nil
 	case MySQL, MariaDB:
 		f := myFamilies[engine]
 		const from = " FROM information_schema.tables WHERE table_schema=%s AND table_type='BASE TABLE'"
 		list := "SELECT CONCAT('T|', table_name)" + fmt.Sprintf(from, quoteLit(c.DBName)) + " ORDER BY 1"
-		// Generates one "SELECT ... COUNT(*)" per table, which the second client then runs.
-		gen := "SELECT CONCAT('SELECT CONCAT(''C|'',', QUOTE(table_name), ',''|'',COUNT(*)) FROM `', REPLACE(table_name, '`', '``'), '`;')" +
+		// Generates one "SELECT ... COUNT(*)" per table, which the second client then runs as
+		// root. The tenant chooses the table names: as text they are hexadecimal, as names in
+		// backquotes, and --raw keeps the first client from rewriting backslashes in between.
+		gen := "SELECT CONCAT('SELECT CONCAT(''C|'',CONVERT(0x', HEX(CONVERT(table_name USING utf8mb4)), ' USING utf8mb4),''|'',COUNT(*)) FROM `', REPLACE(table_name, '`', '``'), '`;')" +
 			fmt.Sprintf(from, quoteLit(c.DBName)) + fmt.Sprintf(" ORDER BY data_length+index_length DESC, table_name LIMIT %d", InventoryMax)
-		script := fmt.Sprintf(`C="%[1]s -uroot -N -B"
+		script := fmt.Sprintf(`C="%[1]s -uroot -N -B --default-character-set=utf8mb4"
 $C -e %[2]s || exit 1
-S=$($C -e %[3]s) || exit 1
-printf '%%s\n' "$S" | $C %[4]s`, f.client, shQuote(list), shQuote(gen), shQuote(c.DBName))
+S=$($C --raw -e %[3]s) || exit 1
+printf '%%s\n' "$S" | $C --binary-mode %[4]s`, f.client, shQuote(list), shQuote(gen), shQuote(c.DBName))
 		return Command{Cmd: []string{"sh", "-c", script}, Env: []string{"MYSQL_PWD=" + firstNonEmpty(c.RootPass, c.Password)}}, nil
 	case Mongo:
 		js := fmt.Sprintf(`const rows = [];
@@ -140,9 +141,9 @@ func Extensions(engine string, shared bool, c Credentials, available bool) (cmd 
 		user = "postgres"
 	}
 	if available {
-		return Command{Cmd: []string{"psql", "-At", "-U", user, "-d", "postgres", "-c", "SELECT name FROM pg_available_extensions ORDER BY 1"}}, true
+		return Command{Cmd: []string{"psql", "-At", "-U", user, "-d", "postgres", "-c", "SELECT name FROM pg_available_extensions ORDER BY 1"}, Env: []string{pgAdminEnv}}, true
 	}
-	return Command{Cmd: []string{"psql", "-At", "-U", user, "-d", c.DBName, "-c", "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1"}}, true
+	return Command{Cmd: []string{"psql", "-At", "-U", user, "-d", c.DBName, "-c", "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1"}, Env: []string{pgAdminEnv}}, true
 }
 
 // MissingExtensions lists the installed extensions (one per line) that the other list lacks.

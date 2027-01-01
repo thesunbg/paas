@@ -16,7 +16,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -24,6 +23,7 @@ import (
 	"github.com/thesunbg/paas/internal/detect"
 	"github.com/thesunbg/paas/internal/model"
 	"github.com/thesunbg/paas/internal/proto"
+	"github.com/thesunbg/paas/internal/safeyaml"
 	"github.com/thesunbg/paas/internal/templates"
 )
 
@@ -184,7 +184,10 @@ func (b *Builder) Build(ctx context.Context, req proto.BuildRequest, log Logger)
 		return proto.BuildReply{Error: "build failed: " + err.Error(), CommitSHA: sha, CommitMessage: msg, Detected: rep.Detected, Prisma: rep.Prisma}
 	}
 	if plan.Static {
-		removeSymlinks(rep.StaticPath, log)
+		if err := removeSpecial(rep.StaticPath, log); err != nil {
+			_ = os.RemoveAll(rep.StaticPath)
+			return proto.BuildReply{Error: "build failed: clean static output: " + err.Error(), CommitSHA: sha, CommitMessage: msg, Detected: rep.Detected, Prisma: rep.Prisma}
+		}
 		if _, err := os.Stat(filepath.Join(rep.StaticPath, "index.html")); err != nil {
 			log("warning: build output has no index.html")
 		}
@@ -231,6 +234,18 @@ func (b *Builder) checkout(ctx context.Context, req proto.BuildRequest, dest str
 	if req.CommitSHA != "" {
 		head, _ := gitOut(ctx, dest, "rev-parse", "HEAD")
 		if !strings.HasPrefix(head, req.CommitSHA) {
+			if req.CommitOnBranch {
+				ref := "HEAD"
+				if branch != "" {
+					ref = "refs/heads/" + branch
+				}
+				fetch := func(depth string) error {
+					return runStreaming(ctx, logR, dest, env, "git", append(slices.Clone(guard), "fetch", "--quiet", "--no-tags", "--depth", depth, "origin", ref)...)
+				}
+				if err := onBranch(ctx, dest, req.CommitSHA, fetch); err != nil {
+					return "", "", errors.New(redact(err.Error()))
+				}
+			}
 			if err := runStreaming(ctx, logR, dest, env, "git", append(slices.Clone(guard), "fetch", "--depth", "1", "origin", req.CommitSHA)...); err != nil {
 				return "", "", fmt.Errorf("fetch commit %s: %s", req.CommitSHA, redact(err.Error()))
 			}
@@ -252,6 +267,23 @@ func (b *Builder) checkout(ctx context.Context, req proto.BuildRequest, dest str
 	return sha, msg, nil
 }
 
+// branchDepth is how far behind the tip of its branch a commit may be when CommitOnBranch
+// is set. The clone is shallow, so the history is fetched in two steps.
+var branchDepth = []string{"50", "1000"}
+
+// onBranch checks that a commit is in the history of the branch that fetch brings to dest.
+func onBranch(ctx context.Context, dest, sha string, fetch func(depth string) error) error {
+	for _, depth := range branchDepth {
+		if err := fetch(depth); err != nil {
+			return fmt.Errorf("fetch the branch history: %w", err)
+		}
+		if _, err := gitOut(ctx, dest, "merge-base", "--is-ancestor", sha, "FETCH_HEAD"); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("commit %s is not in the last %s commits of the branch; deploy it by hand if it is the one you want", sha, branchDepth[len(branchDepth)-1])
+}
+
 func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
@@ -259,41 +291,53 @@ func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+// maxLogLine is where a longer output line is cut.
+const maxLogLine = 64 << 10
+
 // runStreaming runs a command, forwarding combined output line by line.
 func runStreaming(ctx context.Context, log Logger, dir string, env []string, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), env...)
+	// Children that outlive the command keep its output open: do not wait for them.
+	cmd.WaitDelay = 10 * time.Second
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	cmd.Stderr = pw
-	var tail []string
-	var mu sync.Mutex
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sc := bufio.NewScanner(pr)
-		sc.Buffer(make([]byte, 64*1024), 1024*1024)
-		for sc.Scan() {
-			line := sc.Text()
-			log(line)
-			mu.Lock()
-			tail = append(tail, line)
-			if len(tail) > 5 {
-				tail = tail[1:]
-			}
-			mu.Unlock()
-		}
+		forwardLines(pr, log)
 	}()
 	err := cmd.Run()
 	pw.Close()
 	<-done
 	if err != nil {
-		mu.Lock()
-		defer mu.Unlock()
 		return fmt.Errorf("%s: %v", name, err)
 	}
 	return nil
+}
+
+// forwardLines logs every line of r, cutting long ones. It always reads r to
+// the end: the writer blocks otherwise.
+func forwardLines(r io.Reader, log Logger) {
+	br := bufio.NewReaderSize(r, maxLogLine)
+	for {
+		line, err := br.ReadSlice('\n')
+		text := strings.TrimRight(string(line), "\r\n")
+		if errors.Is(err, bufio.ErrBufferFull) {
+			text += " ... (line cut)"
+			for errors.Is(err, bufio.ErrBufferFull) {
+				_, err = br.ReadSlice('\n')
+			}
+		}
+		if len(line) > 0 {
+			log(text)
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 func writeEnvFile(path string, env map[string]string) error {
@@ -333,14 +377,26 @@ func ImageName(serviceID, deploymentID string) string {
 
 var shaRe = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 
-// removeSymlinks deletes symbolic links from a static build output so the edge
-// proxy can never be tricked into serving files outside the site.
-func removeSymlinks(root string, log Logger) {
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err == nil && d.Type()&os.ModeSymlink != 0 {
-			_ = os.Remove(p)
-			log("removed symlink from static output: " + strings.TrimPrefix(p, root))
+// removeSpecial deletes everything but directories and regular files from a
+// static build output: the edge proxy runs as root on the host, so a symlink
+// would serve files outside the site, a device node the host's disk, and a FIFO
+// would block the request that opens it.
+func removeSpecial(root string, log Logger) error {
+	return filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
+		if d.IsDir() || d.Type().IsRegular() {
+			return nil
+		}
+		if err := os.Remove(p); err != nil {
+			return err
+		}
+		what := "special file"
+		if d.Type()&os.ModeSymlink != 0 {
+			what = "symlink"
+		}
+		log("removed " + what + " from static output: " + strings.TrimPrefix(p, root))
 		return nil
 	})
 }
@@ -349,7 +405,7 @@ var argRe = regexp.MustCompile(`(?im)^\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)`)
 
 func declaredArgs(dockerfile string) map[string]bool {
 	out := map[string]bool{}
-	data, _ := os.ReadFile(dockerfile)
+	data, _ := detect.ReadFile(dockerfile)
 	for _, m := range argRe.FindAllStringSubmatch(string(data), -1) {
 		out[m[1]] = true
 	}
@@ -429,7 +485,7 @@ func findCompose(src, path string) (*proto.ComposeFile, error) {
 		}
 		full := filepath.Join(src, rel)
 		st, err := os.Lstat(full)
-		if err != nil || !st.Mode().IsRegular() || st.Size() > 256<<10 {
+		if err != nil || !st.Mode().IsRegular() || st.Size() > safeyaml.MaxSize {
 			continue
 		}
 		data, err := os.ReadFile(full)
@@ -441,7 +497,7 @@ func findCompose(src, path string) (*proto.ComposeFile, error) {
 				Build yaml.Node `yaml:"build"`
 			} `yaml:"services"`
 		}
-		if err := yaml.Unmarshal(data, &f); err != nil {
+		if err := safeyaml.Unmarshal(data, &f); err != nil {
 			if path != "" {
 				return nil, fmt.Errorf("invalid compose file %s: %w", path, err)
 			}
@@ -460,6 +516,7 @@ func findCompose(src, path string) (*proto.ComposeFile, error) {
 			continue
 		}
 		cf := &proto.ComposeFile{Path: rel, Content: string(data), Services: names, Files: map[string]string{}}
+		total := 0
 		for _, p := range templates.ComposeEnvFiles(data, filepath.ToSlash(filepath.Dir(rel))) {
 			if p == ".." || strings.HasPrefix(p, "../") {
 				continue
@@ -467,6 +524,9 @@ func findCompose(src, path string) (*proto.ComposeFile, error) {
 			st, err := os.Lstat(filepath.Join(src, p))
 			if err != nil || !st.Mode().IsRegular() || st.Size() > 64<<10 {
 				continue
+			}
+			if total += int(st.Size()); total > templates.MaxEnvFileBytes {
+				break
 			}
 			if b, err := os.ReadFile(filepath.Join(src, p)); err == nil {
 				cf.Files[p] = string(b)

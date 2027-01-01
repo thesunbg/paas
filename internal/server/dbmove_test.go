@@ -105,6 +105,11 @@ func (e *minorEnv) serviceBySlug(t *testing.T, slug string) *store.Service {
 	return nil
 }
 
+// writesBack: the read-only mode was lifted, on a dedicated or a shared server.
+func writesBack(tl []string) bool {
+	return at(tl, "RESET default_transaction_read_only") >= 0 || at(tl, "DROP EVENT TRIGGER paas_read_only") >= 0
+}
+
 // at returns the index of the first timeline entry containing all of parts, or -1.
 func at(tl []string, parts ...string) int {
 	for i, l := range tl {
@@ -307,7 +312,7 @@ func TestMajorUpgradeFailureBeforeFlip(t *testing.T) {
 				t.Fatal("the new dedicated server was left behind")
 			}
 			tl := e.agent.tlCopy()
-			if i := at(tl, "default_transaction_read_only = off"); i < 0 {
+			if !writesBack(tl) {
 				t.Fatalf("writes were not re-enabled:\n%s", strings.Join(tl, "\n"))
 			}
 			if tc.shared && strings.Contains(tc.name, "restore") {
@@ -386,7 +391,7 @@ func TestResumeMove(t *testing.T) {
 		if fresh, _ := e.s.store.ServiceByID(ctx, web.ID); fresh.Status != model.StatusRunning {
 			t.Fatalf("linked service status %s", fresh.Status)
 		}
-		if at(e.agent.tlCopy(), "default_transaction_read_only = off") < 0 {
+		if !writesBack(e.agent.tlCopy()) {
 			t.Fatal("writes were not re-enabled")
 		}
 	})
@@ -485,6 +490,9 @@ func TestUpgradingBlocksOtherOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.runScheduledBackups(ctx)
+	for i := 0; i < 50 && len(e.agent.opsCopy()) == 0; i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
 	if ops := e.agent.opsCopy(); len(ops) == 0 {
 		t.Fatal("scheduled backups did not run for a ready database: the check above proves nothing")
 	}

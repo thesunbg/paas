@@ -48,7 +48,7 @@ func (a *Agent) scanImage(ctx context.Context, req *proto.ScanRequest, log func(
 		return nil, err
 	}
 	log("==> scanning " + req.Image + " for known vulnerabilities")
-	pulled, err := a.rt.ExportImage(ctx, req.Image, req.Pull, req.PlainHTTPRegistry, f)
+	digest, pulled, err := a.rt.ExportImage(ctx, req.Image, req.Pull, req.PlainHTTPRegistry, f)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -59,5 +59,9 @@ func (a *Agent) scanImage(ctx context.Context, req *proto.ScanRequest, log func(
 	if err != nil {
 		return nil, err
 	}
-	return a.scanner.ScanArchive(ctx, path, log)
+	res, err := a.scanner.ScanArchive(ctx, path, log)
+	if err == nil {
+		res.Digest = digest
+	}
+	return res, err
 }

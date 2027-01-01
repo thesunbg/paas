@@ -149,6 +149,12 @@ func (s *Store) FlipDatabase(ctx context.Context, id, oldService, newService, ve
 	return tag.RowsAffected() == 1, err
 }
 
+// SetDatabasePassword stores a new main password (encrypted).
+func (s *Store) SetDatabasePassword(ctx context.Context, id, enc string) error {
+	_, err := s.q(ctx).Exec(ctx, `UPDATE databases SET password_enc=$2 WHERE id=$1`, id, enc)
+	return err
+}
+
 // ClaimDatabaseStatus moves a database from `from` to `to` and reports whether it was in `from`.
 func (s *Store) ClaimDatabaseStatus(ctx context.Context, id, from, to string) (bool, error) {
 	tag, err := s.q(ctx).Exec(ctx, `UPDATE databases SET status=$3, error='' WHERE id=$1 AND status=$2`, id, from, to)
@@ -336,6 +342,23 @@ func (s *Store) UsedPublicPorts(ctx context.Context) (map[int]bool, error) {
 		out[p] = true
 	}
 	return out, rows.Err()
+}
+
+// ReleasedPort is a public port a database gave back.
+type ReleasedPort struct {
+	Port       int
+	DatabaseID string
+	TeamID     *string // nil: gone with its project
+	ReleasedAt time.Time
+}
+
+// ReleasedPublicPorts lists the ports given back, the longest unused first.
+func (s *Store) ReleasedPublicPorts(ctx context.Context) ([]ReleasedPort, error) {
+	rows, err := s.q(ctx).Query(ctx, `SELECT port, database_id, team_id, released_at FROM released_public_ports ORDER BY released_at, port`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[ReleasedPort])
 }
 
 // DBMetric is one sample of a database's size and connections.

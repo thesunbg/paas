@@ -1,9 +1,12 @@
 package network
 
 import (
+	"errors"
 	"net"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -60,5 +63,52 @@ func TestAddressPlan(t *testing.T) {
 	}
 	if MaxNodes([2]int{10, 100}) != 155 || MaxNodes([2]int{10, 0}) != 250 {
 		t.Fatal("max nodes")
+	}
+}
+
+func TestDNSLimits(t *testing.T) {
+	s := &DNSServer{records: map[string][]string{"web.p.internal.": {"10.0.0.5"}}, listening: map[string]*dns.Server{}, client: &dns.Client{}}
+	const ip = "127.0.0.77"
+	if err := s.ListenOn(ip); err != nil {
+		t.Skipf("port 53: %v", err)
+	}
+	defer s.Shutdown()
+	q := new(dns.Msg)
+	q.SetQuestion("web.p.internal.", dns.TypeA)
+	for _, netw := range []string{"udp", "tcp"} {
+		r, _, err := (&dns.Client{Net: netw}).Exchange(q, ip+":53")
+		if err != nil || len(r.Answer) != 1 {
+			t.Fatalf("%s: %v %v", netw, r, err)
+		}
+	}
+	bad := q.Copy()
+	bad.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: "x.", Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.IPv4(1, 2, 3, 4)}}
+	if r, _, err := (&dns.Client{Net: "tcp"}).Exchange(bad, ip+":53"); err == nil && len(r.Answer) > 0 {
+		t.Error("a query with an answer section was served")
+	}
+	c, err := net.Dial("tcp", ip+":53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, _ = c.Write(append([]byte{0xff, 0xff}, make([]byte, 65535)...))
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := c.Read(make([]byte, 10)); err == nil {
+		t.Errorf("a 64 KB query was answered (%d bytes)", n)
+	}
+	var open int
+	for range maxDNSConnsPerIP + 20 {
+		c, err := net.Dial("tcp", ip+":53")
+		if err != nil {
+			continue
+		}
+		defer c.Close()
+		_ = c.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if _, err := c.Read(make([]byte, 1)); errors.Is(err, os.ErrDeadlineExceeded) {
+			open++
+		}
+	}
+	if open == 0 || open > maxDNSConnsPerIP {
+		t.Errorf("%d connections of one address stay open", open)
 	}
 }

@@ -10,7 +10,8 @@ import (
 )
 
 func TestCheckCustomDomain(t *testing.T) {
-	s := &Server{cfg: config.Server{BaseDomain: "apps.example.com", DashboardDomain: "paas.example.com", DBHost: "db.apps.example.com"}}
+	s, _ := newTestServer(t)
+	s.cfg = config.Server{BaseDomain: "apps.example.com", DashboardDomain: "paas.example.com", DBHost: "db.apps.example.com"}
 	for _, tc := range []struct {
 		host  string
 		admin bool

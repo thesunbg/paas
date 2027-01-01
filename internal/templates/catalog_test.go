@@ -90,3 +90,28 @@ func TestCatalog(t *testing.T) {
 		t.Errorf("only %d templates", len(All))
 	}
 }
+
+// Apps without a login are private; apps that hand the administrator account to their
+// first visitor, or start with well-known credentials, wait for their owner.
+func TestCatalogOpenApps(t *testing.T) {
+	for _, id := range []string{"redis-insight", "changedetection", "grist"} {
+		if tpl, ok := ByID(id); !ok || !tpl.Services[0].Private {
+			t.Errorf("%s must be private", id)
+		}
+	}
+	for _, id := range []string{"gitea", "n8n", "uptime-kuma", "metabase", "wordpress", "open-webui", "memos", "ghost", "mattermost",
+		"umami", "mealie", "kanboard", "bookstack"} {
+		if tpl, ok := ByID(id); !ok || !tpl.Services[0].SetupFirst {
+			t.Errorf("%s must wait for its owner", id)
+		}
+	}
+	for _, tpl := range All {
+		for _, s := range tpl.Services {
+			for k, v := range s.Env {
+				if s.Private && (strings.Contains(v, "${url}") || strings.Contains(v, "${host}")) {
+					t.Errorf("%s/%s: %s uses the public address of a private service", tpl.ID, s.Name, k)
+				}
+			}
+		}
+	}
+}

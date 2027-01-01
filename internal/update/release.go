@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,7 +50,7 @@ func BinaryName(arch string) string { return "paasd-linux-" + arch }
 // (GitHub: .../releases/latest -> .../releases/tags/<tag>).
 func TagURL(latestURL, tag string) string {
 	base := strings.TrimSuffix(strings.TrimRight(latestURL, "/"), "/latest")
-	return base + "/tags/" + tag
+	return base + "/tags/" + url.PathEscape(tag)
 }
 
 // FetchRelease reads a release from the GitHub API (or anything that answers the same JSON).

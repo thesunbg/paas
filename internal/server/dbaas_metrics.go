@@ -121,30 +121,41 @@ func (s *Server) sampleDatabase(ctx context.Context, db *store.Database, now tim
 
 // enforceQuota switches the database to read-only above its quota and back once
 // it is under 90% of it (PostgreSQL, MySQL and MariaDB; other engines are only reported).
+// The mode is applied again on every sample: a run may have failed, and a dedicated
+// server's administrator can undo it.
 func (s *Server) enforceQuota(ctx context.Context, db *store.Database, c databases.Credentials, serverID string, size int64) {
 	if db.Engine != databases.Postgres && db.Engine != databases.MySQL && db.Engine != databases.MariaDB {
 		return
 	}
-	limit := int64(quotaMB(db)) << 20
-	over := size > limit
-	switch {
-	case over && !db.Options.ReadOnly:
-	case db.Options.ReadOnly && size < limit*9/10:
-	default:
+	limit, was := int64(quotaMB(db))<<20, db.Options.ReadOnly
+	over := size > limit || was && size >= limit*9/10
+	if !over && !was {
+		return
+	}
+	set := func() bool {
+		_, err := s.store.UpdateDatabaseOptions(ctx, db.ID, func(o *store.DBOptions) error {
+			o.ReadOnly = over
+			return nil
+		})
+		return err == nil
+	}
+	// Recorded before it is on and until it is off, so that it never stays on unnoticed.
+	if over && !was && !set() {
 		return
 	}
 	cmd, err := databases.SetReadOnly(db.Engine, db.Mode == "shared", c, over)
 	if err != nil {
 		return
 	}
-	if _, err := s.execOutput(ctx, serverID, cmd, 30*time.Second); err != nil {
-		slog.Warn("database quota", "db", db.Name, "err", err)
+	if _, err := s.execOutput(ctx, serverID, cmd, readOnlyTimeout); err != nil {
+		slog.Warn("database quota", "db", db.Name, "read_only", over, "err", err)
+		if !over {
+			return
+		}
+	}
+	if over == was || !over && !set() {
 		return
 	}
-	_, _ = s.store.UpdateDatabaseOptions(ctx, db.ID, func(o *store.DBOptions) error {
-		o.ReadOnly = over
-		return nil
-	})
 	team := s.teamOfDatabase(ctx, db)
 	if over {
 		slog.Warn("database over quota: read-only", "db", db.Name, "size_mb", size>>20, "quota_mb", quotaMB(db))
@@ -153,6 +164,9 @@ func (s *Server) enforceQuota(ctx context.Context, db *store.Database, c databas
 		s.notify(ctx, team, "database.quota", fmt.Sprintf("Database %s is back under its quota; writes are allowed again.", db.Name), map[string]any{"database": db.ID})
 	}
 }
+
+// readOnlyTimeout covers a database with tens of thousands of tables.
+const readOnlyTimeout = 3 * time.Minute
 
 func (s *Server) teamOfDatabase(ctx context.Context, db *store.Database) string {
 	p, err := s.store.ProjectByID(ctx, db.ProjectID)

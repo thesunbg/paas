@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -89,9 +90,34 @@ func (s *Store) SaveOIDCProvider(ctx context.Context, p *OIDCProvider) (*OIDCPro
 			trusted_domains, allowed_domains, enforce_domains, auto_provision, default_team_id, default_role, groups_claim, group_roles, skip_totp)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING `+oidcProviderCols, args...))
 	}
-	return scanOIDCProvider(s.q(ctx).QueryRow(ctx, `UPDATE oidc_providers SET slug=$1, name=$2, issuer=$3, client_id=$4, client_secret_enc=$5, scopes=$6,
-		enabled=$7, trusted_domains=$8, allowed_domains=$9, enforce_domains=$10, auto_provision=$11, default_team_id=$12, default_role=$13,
-		groups_claim=$14, group_roles=$15, skip_totp=$16 WHERE id=$17 RETURNING `+oidcProviderCols, append(args, p.ID)...))
+	var saved *OIDCProvider
+	err := pgx.BeginFunc(ctx, s.q(ctx), func(tx pgx.Tx) error {
+		var issuer string
+		if err := tx.QueryRow(ctx, `SELECT issuer FROM oidc_providers WHERE id=$1 FOR UPDATE`, p.ID).Scan(&issuer); err != nil {
+			return notFound(err)
+		}
+		var err error
+		saved, err = scanOIDCProvider(tx.QueryRow(ctx, `UPDATE oidc_providers SET slug=$1, name=$2, issuer=$3, client_id=$4, client_secret_enc=$5, scopes=$6,
+			enabled=$7, trusted_domains=$8, allowed_domains=$9, enforce_domains=$10, auto_provision=$11, default_team_id=$12, default_role=$13,
+			groups_claim=$14, group_roles=$15, skip_totp=$16 WHERE id=$17 RETURNING `+oidcProviderCols, append(args, p.ID)...))
+		if err != nil {
+			return err
+		}
+		moved := strings.TrimSuffix(issuer, "/") != strings.TrimSuffix(p.Issuer, "/")
+		if moved { // subjects are only unique within an issuer
+			if _, err := tx.Exec(ctx, `DELETE FROM oidc_identities WHERE provider_id=$1`, p.ID); err != nil {
+				return err
+			}
+		}
+		if moved || !p.Enabled {
+			if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE provider_id=$1`, p.ID); err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `DELETE FROM oidc_logins WHERE provider_id=$1`, p.ID)
+		}
+		return err
+	})
+	return saved, err
 }
 
 func (s *Store) DeleteOIDCProvider(ctx context.Context, id string) error {
@@ -111,7 +137,7 @@ type OIDCIdentity struct {
 // UserByOIDCSubject returns the account linked to (provider, subject), or ErrNotFound.
 func (s *Store) UserByOIDCSubject(ctx context.Context, providerID, subject string) (*User, error) {
 	return scanUser(s.q(ctx).QueryRow(ctx, `SELECT u.id, u.email, u.name, u.password_hash, u.is_admin, u.totp_enabled, u.totp_secret_enc,
-		COALESCE(u.github_id, 0), COALESCE(u.github_login, ''), u.created_at
+		COALESCE(u.github_id, 0), COALESCE(u.github_login, ''), u.email_verified, u.created_at
 		FROM oidc_identities i JOIN users u ON u.id=i.user_id WHERE i.provider_id=$1 AND i.subject=$2`, providerID, subject))
 }
 
@@ -182,4 +208,12 @@ func (s *Store) InstanceOwnerID(ctx context.Context) (string, error) {
 	var id string
 	err := s.q(ctx).QueryRow(ctx, `SELECT id FROM users WHERE is_admin ORDER BY created_at, id LIMIT 1`).Scan(&id)
 	return id, notFound(err)
+}
+
+// EndSessionsOutside signs out the accounts of domains that did not sign in with the
+// provider, except one user (the instance owner) and one session.
+func (s *Store) EndSessionsOutside(ctx context.Context, providerID string, domains []string, exceptUser, keep string) error {
+	_, err := s.q(ctx).Exec(ctx, `DELETE FROM sessions s USING users u WHERE u.id=s.user_id AND split_part(u.email,'@',2)=ANY($2)
+		AND s.provider_id IS DISTINCT FROM $1::uuid AND u.id::text<>$3 AND s.token_hash<>$4`, providerID, domains, exceptUser, keep)
+	return err
 }

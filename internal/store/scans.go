@@ -84,6 +84,12 @@ func (s *Store) ImageScanForDeployment(ctx context.Context, deploymentID string)
 	return scanImageScan(s.q(ctx).QueryRow(ctx, `SELECT `+imageScanCols+` FROM image_scans WHERE deployment_id=$1`, deploymentID))
 }
 
+// ScanOfImage returns the newest completed scan of an image the service deployed.
+func (s *Store) ScanOfImage(ctx context.Context, serviceID, image string) (*ImageScan, error) {
+	return scanImageScan(s.q(ctx).QueryRow(ctx, `SELECT `+imageScanCols+` FROM image_scans WHERE service_id=$1 AND image=$2 AND status='scanned'
+		ORDER BY scanned_at DESC LIMIT 1`, serviceID, image))
+}
+
 // LatestImageScan returns the newest scan of a service.
 func (s *Store) LatestImageScan(ctx context.Context, serviceID string) (*ImageScan, error) {
 	return scanImageScan(s.q(ctx).QueryRow(ctx, `SELECT `+imageScanCols+` FROM image_scans WHERE service_id=$1
